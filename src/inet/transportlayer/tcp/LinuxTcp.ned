@@ -25,6 +25,8 @@ simple LinuxTcp extends Tcp
         @class(Tcp);
         // congestion control: tcp_congestion_control=cubic, TCP_INIT_CWND
         tcpAlgorithmClass = default("TcpCubic");
+        // tcp_is_cwnd_limited(): the slow start of TcpReno, TcpNewReno and DcTcp grows cwnd only while the sender uses it
+        cwndLimitedSlowStart = default(true);
         conn*.algorithm.hystartEnabled = default(true);
         initialWindow = default("rfc6928");
         // loss recovery: tcp_recovery=1, tcp_frto=2, tcp_reordering=3
@@ -32,6 +34,9 @@ simple LinuxTcp extends Tcp
         frtoEnabled = default(true);
         lossUndoEnabled = default(true);
         retainSackAfterRto = default(true);
+        // the duplicate ACK: tcp_may_update_window() takes the window of an ACK at snd_una only
+        // when it grows or is zero, and only then sets FLAG_WIN_UPDATE
+        duplicateAckWindowRule = default("linux");
         rackReoTimerGranularity = default(4ms);
         // timers: tcp_set_rto(), TCP_RTO_MIN, TCP_RTO_MAX, tcp_retries2, tcp_syn_retries,
         // tcp_syn_linear_timeouts, tcp_probe_timer(), and a TIME_WAIT of 60 s (TCP_TIMEWAIT_LEN)
@@ -68,10 +73,15 @@ simple LinuxTcp extends Tcp
         accEcnOptionPolicy = default("linux");
         accEcnBareTimeWaitAck = default(true);
         ecnMarkAll = default(true);
+        // no reset of the retransmission timer and no wait after an ECN-Echo at a congestion
+        // window of one segment: tcp_enter_cwr() and tcp_cwnd_reduction()
+        eceAtOneSegment = default("linux");
         // TCP Fast Open: tcp_fastopen=1, tcp_fastopen_blackhole_timeout_sec=0
         fastopenClientEnabled = default(true);
         fastopenBlackholeTimeout = default(0s);
         fastopenExpOptionEnabled = default(true);
         // connection setup: tcp_conn_request() keeps no data of a SYN without Fast Open
         dropSynData = default(true);
+        // a SYN that arrives again in SYN_RCVD of a passive open: tcp_check_req() re-sends the SYN-ACK
+        resendSynAckForRepeatedSyn = default(true);
 }

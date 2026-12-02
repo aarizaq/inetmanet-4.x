@@ -1143,7 +1143,10 @@ void TcpConnection::configureStateVariables()
     state->synRetries = socketSynRetries >= 0 ? socketSynRetries : (int)tcpMain->par("synRetries");
     state->synLinearTimeouts = tcpMain->par("synLinearTimeouts");
     state->dropSynData = tcpMain->par("dropSynData");
+    state->resendSynAckForRepeatedSyn = tcpMain->par("resendSynAckForRepeatedSyn");
+    state->cwndLimitedSlowStart = tcpMain->par("cwndLimitedSlowStart");
     state->linuxZeroWindowProbe = !strcmp(tcpMain->par("zeroWindowProbe").stringValue(), "linux");
+    state->linuxDuplicateAckWindowRule = !strcmp(tcpMain->par("duplicateAckWindowRule").stringValue(), "linux");
     state->nagle_enabled = tcpMain->par("nagleEnabled"); // Nagle's algorithm (RFC 896) enabled/disabled
     if (corkSockopt >= 0)
         state->tcp_cork = corkSockopt != 0; // TCP_CORK of this connection
@@ -1161,9 +1164,6 @@ void TcpConnection::configureStateVariables()
     state->softIcmpErrorsAbortSetup = tcpMain->par("softIcmpErrorsAbortSetup");
     state->icmpSequenceCheck = tcpMain->par("icmpSequenceCheck");
     state->limited_transmit_enabled = tcpMain->par("limitedTransmitEnabled"); // Limited Transmit algorithm (RFC 3042) enabled/disabled
-    state->increased_IW_enabled = tcpMain->par("increasedIWEnabled"); // Increased Initial Window (RFC 3390) enabled/disabled
-    // initialWindow; the deprecated increasedIWEnabled selects RFC 3390, and only the
-    // other increased window, RFC 6928, conflicts with it
     const char *initialWindow = tcpMain->par("initialWindow");
     if (!strcmp(initialWindow, "rfc6928"))
         state->init_cwnd_mode = 2;
@@ -1171,11 +1171,6 @@ void TcpConnection::configureStateVariables()
         state->init_cwnd_mode = 1;
     else
         state->init_cwnd_mode = 0;
-    if (state->increased_IW_enabled) {
-        if (state->init_cwnd_mode == 2)
-            throw cRuntimeError("Tcp: set either the deprecated increasedIWEnabled or initialWindow = \"rfc6928\", not both");
-        state->init_cwnd_mode = 1;
-    }
     int initialCwnd = tcpMain->par("initialCwnd");
     if (initialCwnd < 0)
         throw cRuntimeError("initialCwnd must be 0 or more, but it is %d", initialCwnd);
@@ -1193,14 +1188,7 @@ void TcpConnection::configureStateVariables()
     state->advertisedMss = state->snd_mss; // our own receive limit; stays when snd_mss falls to the MSS of the peer
     state->ts_support = tcpMain->par("timestampSupport"); // if set, this means that current host supports TS (RFC 7323 section 3)
     const char *tcpEcnMode = tcpMain->par("tcpEcnMode");
-    if (tcpMain->par("ecnWillingness").boolValue()) {
-        // the deprecated parameter replaces a mode that requests no ECN: "off" and the
-        // default, "passive"
-        if (strcmp(tcpEcnMode, "off") != 0 && strcmp(tcpEcnMode, "passive") != 0)
-            throw cRuntimeError("Set the deprecated ecnWillingness or tcpEcnMode, not both");
-        state->ecnMode = TCP_ECN_MODE_RFC3168;
-    }
-    else if (!strcmp(tcpEcnMode, "passive"))
+    if (!strcmp(tcpEcnMode, "passive"))
         state->ecnMode = TCP_ECN_MODE_PASSIVE;
     else if (!strcmp(tcpEcnMode, "rfc3168"))
         state->ecnMode = TCP_ECN_MODE_RFC3168;
@@ -3773,7 +3761,7 @@ uint32_t TcpConnection::getFlightSize() const
     return outstanding > state->limitedTransmitBytes ? outstanding - state->limitedTransmitBytes : 0;
 }
 
-void TcpConnection::updateWndInfo(const Ptr<const TcpHeader>& tcpHeader, bool doAlways)
+bool TcpConnection::updateWndInfo(const Ptr<const TcpHeader>& tcpHeader, bool doAlways)
 {
     uint32_t true_window = tcpHeader->getWindow();
     // RFC 7323 section 2.3:
@@ -3791,6 +3779,11 @@ void TcpConnection::updateWndInfo(const Ptr<const TcpHeader>& tcpHeader, bool do
                          (state->snd_wl2 == tcpHeader->getAckNo() && true_window > state->snd_wnd))))
     {
         // send window should be updated
+        // a window update (duplicateAckWindowRule): any change of the window, as condition (e)
+        // of RFC 5681 section 2 says; or, as Linux tcp_may_update_window() takes the window of
+        // an ACK that acknowledges nothing new, a larger or a zero window only
+        bool changed = state->linuxDuplicateAckWindowRule ? true_window > state->snd_wnd || true_window == 0
+                                                          : true_window != state->snd_wnd;
         state->snd_wnd = true_window;
         if (state->snd_wnd > state->max_window)
             state->max_window = state->snd_wnd;
@@ -3799,7 +3792,9 @@ void TcpConnection::updateWndInfo(const Ptr<const TcpHeader>& tcpHeader, bool do
         state->snd_wl2 = tcpHeader->getAckNo();
 
         emit(sndWndSignal, state->snd_wnd);
+        return changed;
     }
+    return false;
 }
 
 void TcpConnection::sendOneNewSegment(bool fullSegmentsOnly, uint32_t congestionWindow)

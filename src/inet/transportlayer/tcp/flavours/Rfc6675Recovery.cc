@@ -66,7 +66,9 @@ void Rfc6675Recovery::stepA()
         state->lossRecovery = false;
         if (state->prrEnabled)
             prrEndCwndReduction(); // RFC 6937: deflate to ssthresh on leaving recovery
-        conn->getRexmitQueueForUpdate()->discardUpTo(state->snd_una);
+        // No discard of the rexmit queue here: processAckInEstabEtc() discards the acknowledged data before it
+        // calls the algorithm, and snd_una can be one past the end of the queue, when the ACK covers a FIN
+        // that sendFin() sent alone (the queue holds the data and the FIN of a data segment).
     }
 }
 
@@ -153,6 +155,11 @@ void Rfc6675Recovery::stepC()
             // each retransmitted skb in undo_retrans)
             if (retransmission && sentBytes > 0)
                 countUndoRetransmission(seqNum, seqNum + sentBytes);
+
+            // new data moved snd_max, as in sendData() and sendOneNewSegment(); a
+            // retransmission leaves the unacknowledged bytes as they are
+            if (!retransmission)
+                conn->emit(unackedSignal, state->snd_max - state->snd_una);
 
             //"
             // (C.4) The estimate of the amount of data outstanding in the
@@ -329,7 +336,10 @@ void Rfc6675Recovery::receivedDuplicateAck()
             //     cumulative acknowledgment point, which is taken to indicate loss
             //     -- go to step (4).
             //"
-            if (isLost(state->snd_una + 1))
+            // RFC 6675 section 5 step (2): HighACK is the highest byte that is cumulatively
+            // acknowledged, so HighACK + 1 is SND.UNA. SND.UNA + 1 is a byte of the next segment
+            // when the segment at SND.UNA is 1 byte long, and RACK marks a segment as a whole.
+            if (isLost(state->snd_una))
                 step4();
             else {
                 //"
@@ -371,6 +381,7 @@ void Rfc6675Recovery::receivedDuplicateAck()
                             break;
                         state->pipe += sentBytes;
                         state->limitedTransmitBytes += state->snd_max - oldSndMax;
+                        conn->emit(unackedSignal, state->snd_max - state->snd_una);
                     }
                     else
                         break;

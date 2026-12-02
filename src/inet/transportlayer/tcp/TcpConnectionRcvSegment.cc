@@ -208,18 +208,20 @@ TcpEventCode TcpConnection::processSegment1stThru8th(Packet *tcpSegment, const P
         else {
             if (tcpHeader->getSynBit()) {
                 EV_DETAIL << "SYN with unacceptable seqNum in " << stateName(fsm.getState()) << " state received (SYN duplicat?)\n";
-                // A retransmitted SYN in SYN_RCVD shows that our SYN-ACK was lost:
-                // Linux re-sends the SYN-ACK (tcp_check_req()), not a plain ACK. Only
-                // for a passive open, which is a request socket in Linux: in a
-                // simultaneous open, Linux answers with the plain ACK below, and so
-                // it does for a SYN-ACK, which completes a simultaneous open.
+                // A retransmitted SYN in SYN_RCVD shows that our SYN-ACK was lost.
+                // RFC 9293 section 3.10.7.4 answers this unacceptable segment with the
+                // plain ACK below. With resendSynAckForRepeatedSyn, Linux
+                // (tcp_check_req()) re-sends the SYN-ACK. Only for a passive open, which
+                // is a request socket in Linux: in a simultaneous open, Linux answers
+                // with the plain ACK below, and so it does for a SYN-ACK, which completes
+                // a simultaneous open.
                 // AccECN client (RFC 9768 section 3.2.2.1): "The TCP Client MUST also use
                 // the handshake encoding for the pure ACK of any retransmitted SYN/ACK"
                 if (state->accEcnNegotiated && tcpHeader->getAckBit()) {
                     state->accEcnReflectCodepoint = receivedEcnCodepoint(tcpSegment);
                     state->accEcnReflectAce = true;
                 }
-                if (fsm.getState() == TCP_S_SYN_RCVD && !state->active && !tcpHeader->getAckBit()) {
+                if (state->resendSynAckForRepeatedSyn && fsm.getState() == TCP_S_SYN_RCVD && !state->active && !tcpHeader->getAckBit()) {
                     EV_DETAIL << "Re-sending SYN-ACK for the retransmitted SYN\n";
                     // AccECN server (RFC 9768 section 3.1.5): the SYN-ACK feeds back the IP
                     // ECN codepoint of the latest SYN, and after a SYN with (AE,CWR,ECE) =
@@ -663,10 +665,6 @@ TcpEventCode TcpConnection::processSegment1stThru8th(Packet *tcpSegment, const P
             if ((uint32_t)payloadLength == state->snd_mss || (uint32_t)payloadLength + (tcpHeader->getHeaderLength() - TCP_MIN_HEADER_LENGTH).get<B>() == state->snd_mss)
                 state->full_sized_segment_counter++;
 
-            // check for persist probe
-            if (payloadLength == 1)
-                state->ack_now = true; // TODO how to check if it is really a persist probe?
-
             updateRcvQueueVars();
 
             if (hasEnoughSpaceForSegmentInReceiveQueue(tcpSegment, tcpHeader)) { // enough freeRcvBuffer in rcvQueue for new segment?
@@ -751,8 +749,14 @@ TcpEventCode TcpConnection::processSegment1stThru8th(Packet *tcpSegment, const P
                     state->ack_now = true;
 
                 if (seqGreater(state->snd_una, old_snd_una)) {
-                    // notify
-                    tcpAlgorithm->receivedAckForUnackedData(old_snd_una);
+                    // notify, but not of the ACK that completes the handshake in SYN_RCVD, as in
+                    // processAckInEstabEtc(): it acknowledges only the SYN-ACK, the SYN is no data
+                    // for the congestion control (RFC 5681 section 3.1), and established() has
+                    // just initialized the algorithm. A TCP Fast Open server can have sent data
+                    // in SYN_RCVD: an ACK beyond the SYN-ACK acknowledges data.
+                    bool acksFastOpenData = state->fastopenAccelerated && seqGreater(tcpHeader->getAckNo(), state->iss + 1);
+                    if (fsm.getState() != TCP_S_SYN_RCVD || acksFastOpenData)
+                        tcpAlgorithm->receivedAckForUnackedData(old_snd_una);
 
                     // in the receivedAckForUnackedData we need the old value
                     state->dupacks = 0;
@@ -1722,8 +1726,9 @@ bool TcpConnection::processAckInEstabEtc(Packet *tcpSegment, const Ptr<const Tcp
         // should be updated", also by a duplicate ACK, by a window update when nothing is
         // in flight, and by a data segment of the peer; updateWndInfo() keeps old segments
         // out (SND.WL1, SND.WL2)
-        if (state->snd_una == tcpHeader->getAckNo())
-            updateWndInfo(tcpHeader);
+        // the duplicate ACK test reads whether this ACK is a window update (condition (e) of
+        // RFC 5681 section 2), because snd_wnd already holds the window of this ACK
+        state->snd_wnd_updated = state->snd_una == tcpHeader->getAckNo() && updateWndInfo(tcpHeader);
 
         if (state->accEcnNegotiated)
             processAccEcnAce(tcpHeader);

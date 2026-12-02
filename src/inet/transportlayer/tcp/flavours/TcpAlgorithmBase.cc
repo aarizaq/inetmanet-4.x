@@ -229,6 +229,9 @@ void TcpAlgorithmBase::established(bool active)
     else
         state->snd_cwnd = state->snd_effmss; // RFC 2001
 
+    // the record of cwnd starts with the initial window, at the time of the establishment
+    conn->emit(cwndSignal, state->snd_cwnd);
+
     if (active) {
         // finish connection setup with ACK (possibly piggybacked on data)
         EV_INFO << "Completing connection setup by sending ACK (possibly piggybacked on data)\n";
@@ -286,6 +289,8 @@ void TcpAlgorithmBase::connectionClosed()
 void TcpAlgorithmBase::processTimer(cMessage *timer, TcpEventCode& event)
 {
     if (timer == rexmitTimer) {
+        // the expiry ends the wait after an ECN-Echo at one segment (eceHold)
+        state->eceHold = false;
         // RFC 3168, section 6.1.2: after an ECN-Echo at a congestion window of one
         // segment, "The sending TCP MUST reset the retransmit timer", also with
         // nothing in flight, and when it expires, the sender "will then be able to
@@ -686,6 +691,12 @@ void TcpAlgorithmBase::rttMeasurementCompleteUsingTS(uint32_t echoedTS)
 
 bool TcpAlgorithmBase::sendData(bool sendCommandInvoked)
 {
+    // RFC 3168 section 6.1.2: after an ECN-Echo at a congestion window of one segment, the
+    // sender "will then be able to send a new packet only when the retransmit timer expires"
+    if (state->eceHold) {
+        EV_INFO << "No new data until the retransmission timer expires, after an ECN-Echo at one segment\n";
+        return false;
+    }
     // RFC 2581, pages 7 and 8: "When TCP has not received a segment for
     // more than one retransmission timeout, cwnd is reduced to the value
     // of the restart window (RW) before transmission begins.
@@ -1075,7 +1086,9 @@ bool TcpAlgorithmBase::isDuplicateAck(const TcpHeader *tcpHeader, uint32_t paylo
     //    (1) snd_una == ackNo
     //    (2) segment contains no data
     //    (3) there's unacked data (snd_una != snd_max)
-    return state->snd_una == tcpHeader->getAckNo() && payloadLength == 0 && state->snd_una != state->snd_max;
+    //    (4) the ACK is no window update (condition (e) of RFC 5681 section 2)
+    return state->snd_una == tcpHeader->getAckNo() && payloadLength == 0 && state->snd_una != state->snd_max
+           && !state->snd_wnd_updated;
 }
 
 void TcpAlgorithmBase::countDuplicateAck(const TcpHeader *tcpHeader, uint32_t payloadLength)
@@ -1230,11 +1243,14 @@ uint32_t TcpAlgorithmBase::calculateSsthreshForFastRecovery()
 {
     // RFC 5681 equation (4), also RFC 6675 section 5 step (4.2):
     // ssthresh = max(FlightSize / 2, 2*SMSS)
-    return std::max(conn->getFlightSize() / 2, 2 * state->snd_mss);
+    return calculateSsthresh(conn->getFlightSize());
 }
 
 uint32_t TcpAlgorithmBase::calculateSsthresh(uint32_t bytesInFlight)
 {
+    // RFC 5681 equation (4): ssthresh = max(FlightSize / 2, 2*SMSS). SMSS is the largest segment that the
+    // sender can transmit, without the TCP/IP headers and options (RFC 5681 section 2), so it is snd_effmss,
+    // snd_mss less the timestamp option that each segment carries.
     return std::max(bytesInFlight / 2, 2 * state->snd_effmss);
 }
 

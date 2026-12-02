@@ -4,40 +4,136 @@ on:
   push:
     branches:
       - master
+  # a pull request and the commit of a group of the merge queue run all tests (TR-CI-SELECTION, TR-CI-FULL-RUN) when
+  # they change a path that can change a result of these tests, and else the check passes at once; the validation tests
+  # have no records in the test map, so they have no selection
+  pull_request:
+    branches:
+      - master
+  merge_group:
   workflow_dispatch:
     # nothing
 
+# A new commit of a pull request stops the old run of the pull request, whose result does not count any more. The other
+# runs each have a group of their own, so that no run of master or of the merge queue waits for another or stops it.
+concurrency:
+  group: validation-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
+  changes:
+    name: Paths that can change a result
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read # the job Landing of a push
+      contents: read
+      pull-requests: read
+      statuses: read # the status Trivial landing of a push
+    outputs:
+      relevant: ${{ steps.paths.outputs.relevant }}
+    steps:
+      - uses: actions/checkout@v6
+        # master_green.py, which decides if a push is a trivial landing
+        if: github.event_name == 'push'
+        with:
+          sparse-checkout: doc/project/enforcement
+          persist-credentials: false
+      - name: Select the paths of the change
+        id: paths
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NUMBER: ${{ github.event.pull_request.number }}
+          GROUP_BASE: ${{ github.event.merge_group.base_sha }}
+          GROUP_HEAD: ${{ github.event.merge_group.head_sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+        run: |
+          # the build, the NED folders (a test can load a NED type of each of them), the tests of this kind, the scripts
+          # and the configuration of the build and of the run, and this workflow
+          paths='^(src|examples|showcases|tutorials|tests/networks|tests/validation|tests/validation|python|_scripts|bin)/'
+          paths+='|^(inet\.opp|\.oppbuildspec|\.oppfeatures|\.oppfeaturestate\.default|\.nedfolders|\.nedexclusions\.default|Makefile|setenv)$'
+          paths+='|^\.github/workflows/validation-tests\.yml$'
+          if [ "$GITHUB_EVENT_NAME" = merge_group ]; then
+            # the commit of a group of the merge queue: the files of the group since master. The compare API lists at most
+            # 300 files, and a longer list can hide a path.
+            gh api "repos/$GITHUB_REPOSITORY/compare/$GROUP_BASE...$GROUP_HEAD" --jq '.files[] | .filename, (.previous_filename // empty)' \
+              > "$RUNNER_TEMP/files.txt"
+            limit=300
+          elif [ "$GITHUB_EVENT_NAME" = push ]; then
+            # a push to master: the files of the push
+            gh api "repos/$GITHUB_REPOSITORY/compare/$PUSH_BEFORE...$GITHUB_SHA" --jq '.files[] | .filename, (.previous_filename // empty)' \
+              > "$RUNNER_TEMP/files.txt"
+            limit=300
+          else
+            # a run by hand tests the branch
+            if [ -z "$NUMBER" ]; then
+              echo "relevant=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            # a renamed file has its old path in previous_filename
+            gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$NUMBER/files" --jq '.[] | .filename, (.previous_filename // empty)' \
+              > "$RUNNER_TEMP/files.txt"
+            limit=3000
+          fi
+          # GitHub lists at most 3000 files of a pull request and 300 of a comparison; a longer list can hide a path
+          if [ "$(wc -l < "$RUNNER_TEMP/files.txt")" -ge "$limit" ] || grep -qE "$paths" "$RUNNER_TEMP/files.txt"; then
+            if [ "$GITHUB_EVENT_NAME" = push ] \
+                && [ "$(python3 doc/project/enforcement/master_green.py is-trivial --commit "$GITHUB_SHA")" = trivial ]; then
+              # a trivial landing starts no test (TR-CI-FULL-RUN): the job Landing of "Check: master green" decides it, and
+              # Master green follows the commit before the push
+              echo "relevant=false" >> "$GITHUB_OUTPUT"
+              echo "The landing of ${GITHUB_SHA:0:10} is trivial; the tests do not run." >> "$GITHUB_STEP_SUMMARY"
+            else
+              echo "relevant=true" >> "$GITHUB_OUTPUT"
+            fi
+          else
+            echo "relevant=false" >> "$GITHUB_OUTPUT"
+            echo "No path of the change can change a result of the validation tests; the tests do not run." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
   validation-tests:
+    needs: changes
+    # No `if:` for the job (TR-REQ-REPORTS): its steps skip for a change without a path that can change a result, and
+    # for a trivial landing.
     runs-on: ubuntu-latest
     # runs-on: [self-hosted, linux]
     strategy:
       matrix:
         mode: ["release"]
       fail-fast: false
+    env:
+      # the tests run for a change with a path that can change a result, but not for a trivial landing
+      RUN_TESTS: ${{ needs.changes.outputs.relevant == 'true' }}
     steps:
+      - name: No test is necessary
+        if: env.RUN_TESTS != 'true'
+        run: echo "No validation test runs; the summary of the job 'Paths that can change a result' gives the reason. The check passes."
       - uses: actions/checkout@v6
+        if: env.RUN_TESTS == 'true'
         with:
           repository: omnetpp/omnetpp
           path: omnetpp
           ref: omnetpp-6.x
       - uses: actions/checkout@v6
+        if: env.RUN_TESTS == 'true'
         with:
           path: inet
       - run: mkdir -p /home/runner/work/ccache
+        if: env.RUN_TESTS == 'true'
       - uses: actions/cache/restore@v5
+        if: env.RUN_TESTS == 'true'
         with:
           path: /home/runner/work/ccache
           key: native-${{ matrix.mode }}-ccache-${{ github.run_id }}
           # See: https://github.com/actions/cache/blob/main/tips-and-workarounds.md#update-a-cache
           restore-keys: native-${{ matrix.mode }}-ccache
       - name: Build and test
+        if: env.RUN_TESTS == 'true'
         env:
           MODE: ${{ matrix.mode }}
         run: |
           echo "::group::Installing packages"
-          sudo apt update
-          sudo apt install -y --no-install-recommends git wget curl ca-certificates \
+          sudo apt -o Acquire::Retries=10 update
+          sudo apt -o Acquire::Retries=10 install -y --no-install-recommends git wget curl ca-certificates \
             make ccache clang lld gdb bison flex perl doxygen graphviz libxml2-dev zlib1g-dev \
             libavcodec-dev libavformat-dev libavutil-dev libswresample-dev libz3-dev libopenscenegraph-dev \
             python3 python3-venv
@@ -58,5 +154,27 @@ jobs:
           echo "::group::Running validation tests"
           # INET's inet.opp names INET's validation module as the runner, which applies no project
           # defaults, so the command gives the mode
-          opp_run_validation_tests --load $INET_ROOT -p inet -m $MODE
+          # with INFO lines and an output without a buffer, the log shows when each phase before the first test (the
+          # builds, the collection of the tests, the selection) starts and ends
+          PYTHONUNBUFFERED=1 opp_run_validation_tests --load $INET_ROOT -p inet -m $MODE -l INFO
           echo "::endgroup::"
+
+  result:
+    name: Validation tests
+    # The required check of this workflow (TR-REQ-REPORTS): one name in each run, whatever the matrix of the test job is.
+    # `always()` runs it also after a failed or a cancelled job, and then it fails; a skipped required check would count
+    # as green.
+    needs: [changes, validation-tests]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check the results of the jobs
+        env:
+          CHANGES: ${{ needs.changes.result }}
+          TESTS: ${{ needs.validation-tests.result }}
+        run: |
+          echo "changes: $CHANGES, validation-tests: $TESTS"
+          if [ "$CHANGES" != success ] || [ "$TESTS" != success ]; then
+            echo "A job of the validation tests did not pass: changes $CHANGES, validation-tests $TESTS." >> $GITHUB_STEP_SUMMARY
+            exit 1
+          fi

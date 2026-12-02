@@ -5,8 +5,11 @@
 Usage, from the repository root:
   check-pull-request.sh --base origin/master --head refs/pr/1308 --pr 1308
   check-pull-request.sh --base <base-sha> --head <head-sha> --description-file body.md --markdown report.md
+  check-pull-request.sh --base origin/master --required-contexts-file contexts.txt
 
 Without --pr or --description-file the description gate does not run, and the report says so.
+--required-contexts-file gives the required contexts of master to check-required-contexts.sh, one on
+each line; without it, that gate reads them with `gh api`.
 --markdown also writes the report as Markdown, for a CI job summary. The report escapes the output
 of each gate, because a commit message and a description are untrusted text.
 
@@ -37,16 +40,23 @@ def commit_of(ref):
     return out.stdout.strip()
 
 
-def gates(commit_range, description):
-    """(gate, rules, arguments) for each gate, in the order of the review guide."""
+def gates(commit_range, description, required_contexts_file=None, base=None):
+    """(gate, rules, arguments) for each gate, in the order of the review guide.
+
+    check-required-contexts.sh gets base..head instead of the series: it compares master with the
+    head merged into master, because the workflows after the landing come from both."""
+    landing_range = f"{base}..{commit_range.split('..', 1)[1]}" if base else commit_range
     found = [
         ("check-commits.sh", "PR-SPLIT-*, PR-SERIES-*, PR-MSG-*", [commit_range]),
         ("check-classification.sh", "CR-*", [commit_range]),
         ("check-includes.sh", "PR-SERIES-BUILDS: every #include resolves", [commit_range]),
         ("check-ned-params.sh", "PR-SERIES-BUILDS: every par() is declared", [commit_range]),
         ("check-whatsnew.sh", "RR-WHATSNEW-FILE, RR-MIGRATE-FILE", [commit_range]),
+        ("check-source-lines.sh", "TR-EXPECT-NO-LINE", [commit_range]),
         ("check-baselines.sh", "TR-BASELINE-PIN, TR-BASELINE-PROVENANCE, TR-BASELINE-ATTRIBUTION, PR-REQ-BASELINES",
          [commit_range] + (["--description-file" if description[0] == "--file" else "--pr", description[1]] if description else [])),
+        ("check-required-contexts.sh", "TR-REQ-REPORTS, TR-REQ-GREEN",
+         [landing_range] + (["--required-file", required_contexts_file] if required_contexts_file else [])),
     ]
     if description:
         found.append(("check-pr-description.sh", "PR-REQ-STORY", [*description, "--range", commit_range]))
@@ -122,6 +132,7 @@ def main():
     source.add_argument("--description-file", help="a file that holds the description")
     source.add_argument("--pr", type=int, help="a pull request number, to read its description")
     parser.add_argument("--markdown", help="also write the report as Markdown to this file")
+    parser.add_argument("--required-contexts-file", help="the required contexts of master, one on each line")
     args = parser.parse_args()
     try:
         base, head = commit_of(args.base), commit_of(args.head)
@@ -141,7 +152,7 @@ def main():
     print(f"== the pull-request audit: {commit_range} ==")
     print(f"  {commits} commit(s); the gates are from {gate_commit[:10]}")
     results = []
-    for gate, rules, arguments in gates(commit_range, description):
+    for gate, rules, arguments in gates(commit_range, description, args.required_contexts_file, base):
         print()
         print(f"######## {gate} ({rules})")
         status, output = run(gate, arguments)

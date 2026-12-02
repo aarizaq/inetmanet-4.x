@@ -160,6 +160,7 @@ struct TcpStateVariables
     uint32_t snd_up = 0;            // send urgent pointer
     uint32_t snd_wl1 = 0;           // segment sequence number used for last window update
     uint32_t snd_wl2 = 0;           // segment ack. number used for last window update
+    bool snd_wnd_updated = false;   // the ACK at SND.UNA in process is a window update (duplicateAckWindowRule), so it is no duplicate ACK (condition (e) of RFC 5681 section 2)
     uint32_t iss = 0;               // initial sequence number (ISS)
 
     // receive sequence number variables
@@ -178,8 +179,11 @@ struct TcpStateVariables
     simtime_t syn_rexmit_timeout;   // current SYN/SYN+ACK retransmission timeout
     int synRetries = 12;            // the retransmissions of a SYN or a SYN-ACK, after which the open fails (synRetries parameter)
     bool linuxZeroWindowProbe = false; // the zero-window probe of Linux, without data (zeroWindowProbe parameter)
+    bool linuxDuplicateAckWindowRule = false; // only a larger or a zero window is a window update of an ACK at SND.UNA, as Linux (duplicateAckWindowRule parameter)
     int synLinearTimeouts = 0;      // the retransmissions of a SYN after which its timeout does not double yet (synLinearTimeouts parameter)
     bool dropSynData = false;       // the data of a SYN that Fast Open does not accept is dropped (dropSynData parameter)
+    bool resendSynAckForRepeatedSyn = false; // a SYN that arrives again in SYN_RCVD of a passive open gets the SYN-ACK again, as Linux, not a plain ACK (resendSynAckForRepeatedSyn parameter)
+    bool cwndLimitedSlowStart = false; // the slow start of Rfc5681CongestionControl grows cwnd only while the sender uses it (cwndLimitedSlowStart parameter)
     uint32_t rcvRttUs = 0;          // the receive RTT of Linux, in microseconds times 8 (rcv_rtt_est.rtt_us of tcp_rcv_rtt_update()); 0: no sample yet
     uint32_t rcvRttSeq = 0;         // the sequence number that ends the current measurement without timestamps (rcv_rtt_est.seq)
     simtime_t rcvRttTime = SIMTIME_ZERO; // the start of that measurement (rcv_rtt_est.time); 0: none started
@@ -204,7 +208,6 @@ struct TcpStateVariables
     bool nagle_enabled = false;                 // set if Nagle's algorithm (RFC 896) is enabled
     bool delayed_acks_enabled = false;          // set if delayed ACK algorithm (RFC 1122) is enabled
     bool limited_transmit_enabled = false;      // set if Limited Transmit algorithm (RFC 3042) is enabled
-    bool increased_IW_enabled = false;          // set if Increased Initial Window (RFC 3390) is enabled
     int init_cwnd_mode = 0;                     // initialWindow: 0 = RFC 2001 (one segment), 1 = RFC 3390 (the bound of RFC 5681), 2 = RFC 6928 (IW10)
     uint32_t initialCwndSegments = 0;           // initialCwnd: the initial window in segments, as a Linux route; 0: init_cwnd_mode
 
@@ -304,10 +307,11 @@ struct TcpStateVariables
     bool ect = false; // set if this connection is ECN Capable (ECT stands for ECN-Capable transport, RFC 3168)
     bool endPointIsWillingECN = false; // set if the other end-point is willing to use ECN
     bool ecnSynSent = false; // set if ECN-setup SYN packet was sent
-    int ecnMode = 0; // TCP_ECN_MODE_*, from the tcpEcnMode parameter (or the deprecated ecnWillingness)
+    int ecnMode = 0; // TCP_ECN_MODE_*, from the tcpEcnMode parameter
     bool ecnWillingness = false; // set if current host is willing to use ECN: it answers an ECN-setup SYN (each mode but "off")
     bool rexmit = false; // set if retransmitting data, used to send not-ECT codepoint (RFC 3168, page 20)
     simtime_t eceReactionTime; // records the time of the last ECE reaction
+    bool eceHold = false; // RFC 3168 section 6.1.2: after an ECN-Echo at a congestion window of one segment, no new data until the retransmission timer expires (eceAtOneSegment)
 
     uint32_t dupthresh = 0; // used for TcpTahoe, TcpReno and SACK (RFC 6675)
 
@@ -328,7 +332,7 @@ struct TcpStateVariables
     uint32_t mtupProbeBytes = 0;            // the payload of the probe that sendSegment() makes now, beyond snd_mss
     uint32_t pathMtu = 0;                   // the MTU of the route, the ceiling of a success of the search (Linux icsk_pmtu_cookie)
     // declared here for the code above that already uses it:
-    uint32_t maxPacketsOut = 0;    // peak segments in flight in the current window of data (Linux max_packets_out); drives the cwnd-limited slow-start gate
+    uint32_t maxPacketsOut = 0;    // peak segments in flight in the current window of data (Linux max_packets_out); drives the cwnd-limited slow-start gate of TcpCubic and, with cwndLimitedSlowStart, of Rfc5681CongestionControl
     uint32_t cwndUsageSeq = 0;     // snd_nxt when the current window of data started (Linux cwnd_usage_seq)
     uint32_t snd_effmss = 0;        // effective sender maximum segment size without TCP/IP header options
     bool accEcnNegotiated = false; // set once 3WHS negotiation determines this connection uses AccECN, not classic ECN or no-ECN

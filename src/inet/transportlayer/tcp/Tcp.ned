@@ -69,8 +69,7 @@ import inet.transportlayer.contract.ITcp;
 //      that of RFC 3390 (`rfc3390`, min(4*SMSS, max(2*SMSS, 4380 bytes))), or the
 //      ten segments of RFC 6928 (`rfc6928`, min(10*SMSS, max(2*SMSS, 14600
 //      bytes))), which Linux uses. The `initialCwnd` parameter gives a number of
-//      segments instead, as the `initcwnd` of a Linux route. The deprecated
-//      `increasedIWEnabled` parameter selects `rfc3390`.
+//      segments instead, as the `initcwnd` of a Linux route.
 //
 //   -# The `advertisedWindow` parameter defines the amount of data TCP can
 //      receive without the socket being read by the local user. Note that
@@ -152,6 +151,13 @@ import inet.transportlayer.contract.ITcp;
 //     - Initial sequence numbers come from the simulation clock, or from
 //       `initialSendSequenceNumber`. The hashed generator of RFC 6528 is not
 //       implemented.
+//     - A SYN that arrives again in SYN_RCVD of a passive open gets the SYN-ACK
+//       again, as Linux (tcp_check_req()) does. Section 3.10.7.4 answers an
+//       unacceptable segment with an ACK (a lowercase "should"), but the peer in
+//       SYN-SENT drops an ACK without SYN (section 3.10.7.3), so the handshake
+//       would wait for the retransmission timer of the SYN-ACK.
+//       `resendSynAckForRepeatedSyn = false` gives the ACK of the text, as INET 4.7
+//       had it.
 //    Linux, by parameter: the PSH of Linux (`pushSegmentsOnWriteBoundary`), the
 //    adaptive delayed ACK with its quickack mode (`adaptiveDelayedAcks`), the Nagle
 //    algorithm of Minshall (`minshallNagle`), the zero-window probe of Linux
@@ -240,11 +246,20 @@ import inet.transportlayer.contract.ITcp;
 //    Deviation: the congestion window is kept in bytes rather than in segments,
 //    so a rule that counts segments divides the window by the effective MSS
 //    first.
+//    Deviation: in slow start, `TcpReno`, `TcpNewReno` and `DcTcp` grow the
+//    window only while the sender uses it, as Linux (tcp_is_cwnd_limited())
+//    and RFC 7661 (experimental) section 4.4 do. The text of RFC 5681 grows
+//    the window at each ACK that acknowledges new data, also when the
+//    application or the receive window limits the sender, so the window can
+//    grow without a bound that the path ever carried, and the sender can later
+//    send a burst of that size. `cwndLimitedSlowStart = false` gives the text of
+//    RFC 5681, as INET 4.7 had it.
+//    Linux, by parameter: the window update of Linux, which keeps an ACK with a
+//    smaller window a duplicate ACK (`duplicateAckWindowRule`).
 //
 //  - RFC 3390 - Increasing TCP's Initial Window
 //    The default initial window (`initialWindow = "rfc3390"`), the upper bound of
-//    RFC 5681 section 3.1. `initialWindow = "rfc2001"` gives one segment; the
-//    deprecated `increasedIWEnabled` selects "rfc3390".
+//    RFC 5681 section 3.1. `initialWindow = "rfc2001"` gives one segment.
 //
 //  - RFC 6928 - Increasing TCP's Initial Window (experimental)
 //    IW10, which Linux uses (`initialWindow = "rfc6928"`). A route value can
@@ -258,7 +273,8 @@ import inet.transportlayer.contract.ITcp;
 //
 //  - RFC 9438 - CUBIC for Fast and Long-Distance Networks (obsoletes RFC 8312)
 //    `TcpCubic`, the algorithm of Linux. It grows by the number of segments that an
-//    ACK acknowledges in slow start (RFC 3465, experimental). The hybrid slow start
+//    ACK acknowledges in slow start (RFC 3465, experimental). It grows cwnd in slow start only while the
+//    sender uses it, as Linux does (see `cwndLimitedSlowStart`). The hybrid slow start
 //    of Linux (`hystartEnabled` of ~TcpCubic) is off by default: RFC 9438 section 4.10 asks for
 //    HyStart++ (RFC 9406), which is not implemented, and calls the hybrid slow
 //    start experimental.
@@ -318,6 +334,8 @@ import inet.transportlayer.contract.ITcp;
 //    a host answers an ECN request and requests nothing (`tcpEcnMode =
 //    "passive"`, as Linux `tcp_ecn = 2`), as RFC 9293 SHLD-8 asks for an
 //    implementation; "rfc3168" also requests ECN.
+//    Linux, by parameter: no wait for the retransmission timer after an ECN-Echo
+//    at a congestion window of one segment (`eceAtOneSegment`).
 //
 //  - RFC 9768 - More Accurate ECN Feedback in TCP (AccECN)
 //    The AccECN handshake, the ACE counter, and the AccECN option
@@ -428,6 +446,7 @@ simple Tcp extends SimpleModule like ITcp
         bool sackSupport = default(true); // Selective Acknowledgment (RFC 2018, 2883, 6675) support (header option): SACK is in use on a connection when both ends support it; an algorithm without SACK recovery (TcpTahoe, TcpVegas, TcpWestwood, TcpNoCongestionControl, DumbTcp) turns it off in both directions, so such a host offers no SACK-Permitted and sends no SACK blocks
         int synRetries = default(12); // the retransmissions of a SYN or of a SYN-ACK, after which the open fails (Linux net.ipv4.tcp_syn_retries, its default: 6; Linux has tcp_synack_retries for the SYN-ACK); they alone limit the setup, by count, where Linux limits it by the time of the doubled timeouts: with the defaults, an open fails after about 24 minutes, and RFC 9293 section 3.8.3 asks for at least 3 minutes (MUST-23)
         bool sendDataWithFirstAck = default(true); // an active open sends data that waits at the end of the handshake with the ACK of the SYN-ACK; false: a bare ACK first, and then the data
+        bool resendSynAckForRepeatedSyn = default(true); // a SYN that arrives again in SYN_RCVD of a passive open (its SYN-ACK was lost) gets the SYN-ACK again, as Linux (tcp_check_req()); a deliberate deviation from the text of RFC 9293 section 3.10.7.4 (see RFC 9293 in the documentation above), whose plain ACK the peer in SYN-SENT drops (section 3.10.7.3). false: it gets the plain ACK <SEQ=SND.NXT><ACK=RCV.NXT> of that text, as INET 4.7 did, and the SYN-ACK goes out again when its retransmission timer expires. A simultaneous open always gets the plain ACK
         // Linux behaviors (no RFC)
         int synLinearTimeouts = default(0); // the first retransmissions of a SYN that keep the initial timeout before it doubles, as Linux net.ipv4.tcp_syn_linear_timeouts (its default: 4): with 4 and an initial RTO of 1 s, the SYN timeouts are 1, 1, 1, 1, 1, 2, 4 s; 0: the timeout doubles at each expiry (RFC 6298 section 5.5). synRetries still counts the retransmissions, so the linear timeouts shorten the setup: with 6 retries and 4 linear timeouts, the open fails after about 11 s, where Linux, which limits the setup by the time of the doubled timeouts, gives up after about 131 s
         bool syncookiesAlways = default(false); // model Linux tcp_syncookies=2 (a SYN cookie on every passive open): the cookie quantizes the MSS of the peer down to the IPv4 msstab {536, 1300, 1440, 1460} of net/ipv4/syncookies.c; the other options stay exact
@@ -469,13 +488,14 @@ simple Tcp extends SimpleModule like ITcp
         string tcpAlgorithmClass @examples("TcpCubic", "TcpVegas", "TcpWestwood", "DcTcp", "TcpNewReno", "TcpReno", "TcpTahoe", "TcpNoCongestionControl") = default("TcpNewReno"); // the NED type of the algorithm of each connection, its submodule algorithm: a type of the package inet.transportlayer.tcp.flavours, or a qualified NED type name; the open command of a socket can choose another one. An algorithm without SACK recovery turns sackSupport off
         string initialWindow @enum("rfc2001","rfc3390","rfc6928") = default("rfc3390"); // the initial congestion window: "rfc2001" = 1 SMSS; "rfc3390" = min(4*SMSS, max(2*SMSS, 4380 bytes)), the upper bound of RFC 5681 section 3.1; "rfc6928" = min(10*SMSS, max(2*SMSS, 14600 bytes)), as Linux
         int initialCwnd = default(0); // the initial congestion window in segments, in place of initialWindow, as the initcwnd of a Linux route (dst_metric(RTAX_INITCWND)); 0: initialWindow
-        bool increasedIWEnabled = default(false); // deprecated: the same as initialWindow = "rfc3390" (RFC 3390); an error with initialWindow = "rfc6928"
         int initialSsthresh = default(0xFFFFFFFF); // the first slow-start threshold of each algorithm with slow start, in bytes; RFC 5681 section 3.1: it "SHOULD be set arbitrarily high"; 1 to 4294967295
         bool limitedTransmitEnabled = default(true); // Limited Transmit algorithm (RFC 3042) enabled/disabled, for each algorithm class but DumbTcp
+        bool cwndLimitedSlowStart = default(true); // the slow start of TcpReno, TcpNewReno and DcTcp grows cwnd only while cwnd is below twice the peak segments in flight of the current window of data, as Linux (tcp_is_cwnd_limited()) and RFC 7661 (experimental) section 4.4, so a window that the sender does not use does not grow; a deliberate deviation from the text of RFC 5681 (see RFC 5681 in the documentation above). false: each ACK that acknowledges new data grows cwnd by at most one SMSS, as RFC 5681 section 3.1 says and INET 4.7 did, also for a sender that the application or the receive window limits. TcpCubic has the limit with either value (RFC 9438 section 5.8)
 
         // loss detection and recovery
         string lossDetectionMode @enum("dupthresh","rack") = default("rack"); // SACK loss detection: classic DupThresh (RFC 6675) or RACK time-based (RFC 8985). RACK requires sackSupport.
         int dupthresh = default(3); // the duplicate ACK threshold of the fast retransmit (RFC 5681, RFC 6675) of each algorithm class but DumbTcp; with RACK, the number of SACKed segments at which the reordering window becomes 0; the start of the learned reordering degree; at least 1
+        string duplicateAckWindowRule @enum("rfc","linux") = default("rfc"); // which window of an ACK that acknowledges no new data is a window update, and so no duplicate ACK (RFC 5681 section 2, condition (e)), for each algorithm class but DumbTcp. "rfc": any change of the window, as condition (e) says ("the advertised window in the incoming acknowledgment equals the advertised window in the last incoming acknowledgment"); "linux": a larger window or a zero window, as Linux (tcp_may_update_window(), FLAG_WIN_UPDATE), so a smaller window, which a receiver can offer when out-of-order data takes its buffer (windowShrinkAllowed), keeps the duplicate ACK
         bool tlpEnabled = default(true); // Tail Loss Probe (RFC 8985 section 7): about two SRTTs after the last transmission or ACK of new data, send one probe, so that its ACK starts the repair of a lost tail before the RTO. Requires sackSupport.
         bool prrEnabled = default(true); // Proportional Rate Reduction (RFC 6937) during fast recovery instead of classic cwnd inflation/halving. Requires sackSupport.
         bool frtoEnabled = default(false); // F-RTO spurious-RTO detection (RFC 5682, SACK-enhanced; Linux tcp_frto=2). Requires sackSupport. F-RTO decides at the first ACK after the timeout: the steps 2.b and 3 of RFC 5682 (new data, then the decision at the second ACK) are not modeled, so a delay spike with an ACK for each segment is not detected
@@ -497,7 +517,7 @@ simple Tcp extends SimpleModule like ITcp
 
         // Explicit Congestion Notification (ECN, AccECN)
         string tcpEcnMode @mutable @enum("off","passive","rfc3168","accecn","accecn-passive") = default("passive"); // ECN: "off": no ECN; "passive": answer an ECN-setup SYN (RFC 3168), but request no ECN in an active open (Linux tcp_ecn=2, its default); "rfc3168": request and answer ECN; "accecn": request Accurate ECN (RFC 9768), and answer it and ECN; "accecn-passive": answer Accurate ECN and ECN, but request nothing. Each connection reads it at its open
-        bool ecnWillingness = default(false); // deprecated: true is tcpEcnMode="rfc3168", in place of "off" or "passive"
+        string eceAtOneSegment @enum("rfc","linux") = default("rfc"); // the response of the classic algorithm classes to an ECN-Echo at a congestion window of one segment, which cannot halve. "rfc": reset the retransmission timer and send no new data until it expires, as RFC 3168 section 6.1.2 says ("The sending TCP will then be able to send a new packet only when the retransmit timer expires"); "linux": neither, as Linux, which enters CWR and sends new data as the ACKs arrive (tcp_enter_cwr(), tcp_cwnd_reduction())
         bool accEcnOptionEnabled @mutable = default(true); // AccECN: send the AccECN option, which gives the byte counts of each ECN codepoint (RFC 9768 section 3.2.3: RECOMMENDED); false: only the ACE field (Linux tcp_ecn_option=0). Each connection reads it at its open
         // Linux behaviors (no RFC)
         string accEcnOptionPolicy @enum("rfc","linux") = default("rfc"); // AccECN: when the option goes out and which fields it has. "rfc": the recommended scheme of RFC 9768 section 3.2.3.3: after a byte count changed, with each field that ever changed, in the order that needs fewer fields, and with each field on the SYN-ACK and on the first segments of the client (section 3.2.3.2.1); "linux": as Linux tcp_ecn_option=2: on each segment, kind 174 with each field that fits, but only after the peer sent an option (section 3.2.3.2.3 asks to send it also then); "linux" also counts a duplicate segment that ends at RCV.NXT in the ACE field and the byte counts, as Linux
