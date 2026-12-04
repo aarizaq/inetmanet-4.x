@@ -8,8 +8,8 @@ name: "Test map: chart"
 # group that passed, so its map is the map of the new master. A run without a map with build tables, a run by hand,
 # and a scheduled run when master, omnetpp or opp_repl changed since the last full map run all chart tests with the
 # newest omnetpp and opp_repl, and write a full map. The verdicts of these runs do not count: chart-tests.yml gives
-# the verdict of master in release mode, the queue does not wait for this workflow, and `Master green` does not wait
-# for it. The pull request job of chart-tests.yml takes the map from the artifact test-map-chart.
+# the verdict of each group in release mode, and the queue does not wait for this workflow. The pull request job of
+# chart-tests.yml takes the map from the artifact test-map-chart.
 
 on:
   workflow_run:
@@ -40,15 +40,18 @@ concurrency:
   group: chart-test-map-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'merge_group' }}
 
+# A group of the merge queue runs each job on the self-hosted runners of fw, so that the jobs of pull requests,
+# which take the GitHub runners of the organization, cannot hold back a landing: the jobs that build and test on
+# the large runners (label fw-large), the others on any runner of fw (label fw). The repository variable
+# MERGE_QUEUE_RUNNER=github sends the groups to ubuntu-latest, for example while fw is down.
 jobs:
   environment:
     name: Environment and test map
-    runs-on: ubuntu-latest
+    runs-on: ${{ fromJSON(github.event_name == 'merge_group' && vars.MERGE_QUEUE_RUNNER != 'github' && '["self-hosted", "linux", "fw"]' || '"ubuntu-latest"') }}
     permissions:
-      actions: read # the test maps of the earlier runs, and the landing job of a trivial landing
+      actions: read # the test maps of the earlier runs
       contents: read
       pull-requests: read
-      statuses: read
     outputs:
       # the commit of the run: the commit of the group, the landed commit, or the head of master
       commit: ${{ steps.commit.outputs.commit }}
@@ -59,6 +62,11 @@ jobs:
       run: ${{ steps.commits.outputs.run }}
       omnetpp_commit: ${{ steps.commits.outputs.omnetpp_commit }}
       opp_repl_commit: ${{ steps.commits.outputs.opp_repl_commit }}
+      # the number of splits of the records job and the list of the splits
+      split_count: ${{ steps.commits.outputs.split_count }}
+      splits: ${{ steps.commits.outputs.splits }}
+      # true if a full run in splits has a map for the run times of its split
+      weights: ${{ steps.weights.outputs.found }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -86,12 +94,6 @@ jobs:
               exit 0
             fi
           elif [ "$GITHUB_EVENT_NAME" = workflow_run ]; then
-            # a trivial landing on master starts no test (M9): the job Landing of "Check: master green" decides
-            if [ "$(python3 doc/project/enforcement/master_green.py is-trivial --commit "$commit")" = trivial ]; then
-              echo "skip=true" >> $GITHUB_OUTPUT
-              echo "The landing of ${commit:0:10} is trivial; the run records nothing." >> $GITHUB_STEP_SUMMARY
-              exit 0
-            fi
             # the files and the type of the push; when they are not known, the run records
             if ! _scripts/github/get-push-files.sh "$commit" $RUNNER_TEMP/files.txt $RUNNER_TEMP/messages.txt \
                 $RUNNER_TEMP/type.txt; then
@@ -106,10 +108,10 @@ jobs:
           else
             exit 0
           fi
-          # A change without a path that can change what a chart test uses and without a file of rule H6 of the
-          # chart tests (the two chart workflows and _scripts/github), keeps the map of the commit before it
+          # A change without a path that can change what a chart test uses and without a file of rule H6 of the chart
+          # tests (the two chart workflows, _scripts/github and .github/actions), keeps the map of the commit before it
           # valid: a selection with that map selects nothing for the change.
-          paths='^(src|examples|showcases|tutorials|tests/networks|tests/validation|python|_scripts|bin)/'
+          paths='^(src|examples|showcases|tutorials|tests/networks|tests/validation|python|_scripts|\.github/actions|bin)/'
           paths+='|^(inet\.opp|\.oppbuildspec|\.oppfeatures|\.oppfeaturestate\.default|\.nedfolders|\.nedexclusions\.default|Makefile|setenv)$'
           paths+='|^\.github/workflows/chart-(tests|test-map)\.yml$'
           # the compare API lists at most 300 files, and a longer list can hide a path
@@ -160,6 +162,9 @@ jobs:
           FULL_COMMIT: ${{ steps.full.outputs.commit }}
           FULL_OMNETPP_COMMIT: ${{ steps.full.outputs.omnetpp_commit }}
           FULL_OPP_REPL_COMMIT: ${{ steps.full.outputs.opp_repl_commit }}
+          GH_TOKEN: ${{ github.token }}
+          # the first opp_repl commit whose split of the chart tests runs only the simulations of the split
+          SPLIT_OPP_REPL_COMMIT: c1a3eac719b366f1e48fc52a91a7774982fbf5f4
         run: |
           # An update tests in the environment of its map, so that only the changes since the map can change a record
           # (decision D9). A full run uses the heads of the branches, so the environment of the maps changes only in a
@@ -192,10 +197,25 @@ jobs:
             echo "error: no commit of omnetpp or opp_repl" >&2
             exit 1
           fi
+          # The records job runs in 3 splits of the chart tests. From opp_repl c1a3eac on, a split takes the chart tests
+          # of whole folders and runs only the simulations that they read. An older opp_repl runs all simulations in
+          # each split, so its run has one job. When the check fails, the run has one job.
+          split_count=1
+          if [ "$run" != skip ]; then
+            status=$(gh api "repos/omnetpp/opp_repl/compare/$SPLIT_OPP_REPL_COMMIT...$opp_repl" --jq .status) || status=unknown
+            if [ "$status" = ahead ] || [ "$status" = identical ]; then
+              split_count=3
+            fi
+          fi
           echo "run=$run" >> $GITHUB_OUTPUT
           echo "omnetpp_commit=$omnetpp" >> $GITHUB_OUTPUT
           echo "opp_repl_commit=$opp_repl" >> $GITHUB_OUTPUT
+          echo "split_count=$split_count" >> $GITHUB_OUTPUT
+          echo "splits=$(jq -cn --argjson count $split_count '[range($count)]')" >> $GITHUB_OUTPUT
           echo "The run is a $run run. The jobs use omnetpp $omnetpp and opp_repl $opp_repl." >> $GITHUB_STEP_SUMMARY
+          if [ "$run" != skip ]; then
+            echo "The records job has $split_count splits." >> $GITHUB_STEP_SUMMARY
+          fi
       - uses: actions/upload-artifact@v7
         if: steps.commits.outputs.run == 'update'
         with:
@@ -203,27 +223,52 @@ jobs:
           path: ${{ runner.temp }}/test-map
           if-no-files-found: error
           retention-days: 1
+      - name: Choose the map for the split of a full run
+        id: weights
+        if: steps.commits.outputs.run == 'full' && steps.commits.outputs.split_count != '1'
+        run: |
+          # A full run takes only the run times of a map for its split by time: the newest map of a run by hand, or the
+          # last full map of a scheduled run. Without a map, the split is round-robin by the names of the folders, and
+          # with the map of 98e4aba6a6 the longest of 3 splits then has 154 instead of 110 min of run time.
+          for folder in test-map full-map; do
+            if [ -f $RUNNER_TEMP/$folder/header.json ]; then
+              echo "found=true" >> $GITHUB_OUTPUT
+              echo "folder=$folder" >> $GITHUB_OUTPUT
+              echo "The split of the full run takes the run times of the map of $(jq -r .commit $RUNNER_TEMP/$folder/header.json)." >> $GITHUB_STEP_SUMMARY
+              exit 0
+            fi
+          done
+          echo "The full run has no map, so its split is round-robin by the names of the folders." >> $GITHUB_STEP_SUMMARY
+      - uses: actions/upload-artifact@v7
+        if: steps.weights.outputs.found == 'true'
+        with:
+          name: test-map-for-weights
+          path: ${{ runner.temp }}/${{ steps.weights.outputs.folder }}
+          if-no-files-found: error
+          retention-days: 1
 
   records:
-    name: Records
+    name: Records of split ${{ matrix.split }}
     needs: environment
     if: needs.environment.outputs.run == 'update' || needs.environment.outputs.run == 'full'
-    runs-on: ubuntu-latest
-    # The chart tests run all their simulations before a split applies, so one job runs all of them: the weekly
-    # coverage run needs 90 minutes for all tests, and coverage mode is about 5 times slower than release mode.
+    runs-on: ${{ fromJSON(github.event_name == 'merge_group' && vars.MERGE_QUEUE_RUNNER != 'github' && '["self-hosted", "linux", "fw-large"]' || '"ubuntu-latest"') }}
+    # One job of all chart tests needed 95 to 173 minutes in coverage mode. A split takes the chart tests of whole
+    # folders by time: with the map of 98e4aba6a6, 3 splits have 110, 88 and 88 of the 286 min of run time, and the
+    # largest folder (fragmentation) has the 110 min. An opp_repl before c1a3eac gives one job (the environment job).
     timeout-minutes: 240
+    strategy:
+      matrix:
+        split: ${{ fromJSON(needs.environment.outputs.splits || '[0]') }}
+      fail-fast: false
     env:
       MODE: coverage
       RUN: ${{ needs.environment.outputs.run }}
       # an update tests the changes since the old map, and a sample of the other runs for check V5
       CHANGES: ${{ format('{0}..HEAD', needs.environment.outputs.map_commit) }}
       OPP_REPL_COMMIT: ${{ needs.environment.outputs.opp_repl_commit }}
+      SPLIT: ${{ matrix.split }}
+      SPLIT_COUNT: ${{ needs.environment.outputs.split_count || 1 }}
     steps:
-      - uses: actions/checkout@v6
-        with:
-          repository: omnetpp/omnetpp
-          path: omnetpp
-          ref: ${{ needs.environment.outputs.omnetpp_commit }}
       - uses: actions/checkout@v6
         with:
           path: inet
@@ -233,31 +278,33 @@ jobs:
           fetch-depth: 0
           filter: blob:none
           persist-credentials: false
+      - uses: ./inet/.github/actions/omnetpp
+        with:
+          ref: ${{ needs.environment.outputs.omnetpp_commit }}
       - uses: actions/download-artifact@v7
         if: needs.environment.outputs.run == 'update'
         with:
           name: test-map-for-update
           path: ${{ runner.temp }}/test-map
+      - uses: actions/download-artifact@v7
+        if: needs.environment.outputs.weights == 'true'
+        with:
+          name: test-map-for-weights
+          path: ${{ runner.temp }}/test-map
       - run: mkdir -p /home/runner/work/ccache
       - uses: actions/cache/restore@v5
+        # fw mounts its shared ccache there
+        if: runner.environment == 'github-hosted'
         with:
           path: /home/runner/work/ccache
           key: native-coverage-ccache-${{ github.run_id }}
           # See: https://github.com/actions/cache/blob/main/tips-and-workarounds.md#update-a-cache
           restore-keys: native-coverage-ccache
+      - uses: ./inet/.github/actions/packages
+        with:
+          coverage: true
       - name: Build and record
         run: |
-          echo "::group::Installing packages"
-          sudo apt -o Acquire::Retries=10 update
-          sudo apt -o Acquire::Retries=10 install -y --no-install-recommends git wget curl ca-certificates \
-            make ccache clang lld gdb bison flex perl doxygen graphviz libxml2-dev zlib1g-dev \
-            libavcodec-dev libavformat-dev libavutil-dev libswresample-dev libz3-dev libopenscenegraph-dev \
-            python3 python3-venv jq
-          # the profile runtime of the compiler and the LLVM tools of its version
-          llvm_version=$(clang -dumpversion | cut -d. -f1)
-          sudo apt -o Acquire::Retries=10 install -y --no-install-recommends libclang-rt-$llvm_version-dev llvm-$llvm_version
-          echo "::endgroup::"
-
           source $GITHUB_WORKSPACE/inet/_scripts/github/build-omnetpp.sh
 
           echo "::group::Compiling the scave bindings of omnetpp in release mode"
@@ -282,9 +329,16 @@ jobs:
           echo "::endgroup::"
 
           # -m coverage replaces the release mode that inet.opp gives the chart tests
-          args=(--load $INET_ROOT -p inet -m coverage --no-build --test-map-records $RUNNER_TEMP/records)
+          args=(--load $INET_ROOT -p inet -m coverage --no-build --test-map-records $RUNNER_TEMP/records/test-map-records-$SPLIT)
+          if [ "$SPLIT_COUNT" != 1 ]; then
+            # the 3 jobs make the same selection and the same split, so each chart test runs in one split
+            args+=(--split-count $SPLIT_COUNT --split-index $SPLIT)
+          fi
           if [ "$RUN" = update ]; then
             args+=(--changes $CHANGES --test-map $RUNNER_TEMP/test-map --sample 0.05)
+          elif [ -d $RUNNER_TEMP/test-map ]; then
+            # a full run takes only the run times of the map, for its split by time
+            args+=(--test-map $RUNNER_TEMP/test-map)
           fi
           echo "::group::Running chart tests in coverage mode"
           set +e
@@ -293,18 +347,19 @@ jobs:
           set -e
           echo "::endgroup::"
           # the records give what the runs used, and not the verdicts, and some results differ in coverage mode
-          echo "The chart tests in coverage mode ended with the exit code $status; the verdict does not count." >> $GITHUB_STEP_SUMMARY
+          echo "The chart tests of split $SPLIT in coverage mode ended with the exit code $status; the verdict does not count." >> $GITHUB_STEP_SUMMARY
 
-          if [ -d $RUNNER_TEMP/records ]; then
+          # the split with the largest folder (split 0) has a test whenever the selection has one
+          if [ "$SPLIT" = 0 ] && [ -d $RUNNER_TEMP/records/test-map-records-$SPLIT ]; then
             echo "::group::Making the build tables of the test map"
             # the build tables of this build go into the records, for the job Test map
-            opp_update_test_map --load $INET_ROOT -p inet --no-build --no-run --records $RUNNER_TEMP/records -o $RUNNER_TEMP/map-of-the-records
+            opp_update_test_map --load $INET_ROOT -p inet --no-build --no-run --records $RUNNER_TEMP/records/test-map-records-$SPLIT -o $RUNNER_TEMP/map-of-split-0
             echo "::endgroup::"
           fi
       - uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: test-map-records
+          name: test-map-records-${{ matrix.split }}
           path: ${{ runner.temp }}/records
           if-no-files-found: ignore
           retention-days: 7
@@ -316,19 +371,15 @@ jobs:
     if: >-
       always() && needs.environment.result == 'success'
       && (needs.environment.outputs.run == 'update' || needs.environment.outputs.run == 'full')
-    runs-on: ubuntu-latest
+    runs-on: ${{ fromJSON(github.event_name == 'merge_group' && vars.MERGE_QUEUE_RUNNER != 'github' && '["self-hosted", "linux", "fw-large"]' || '"ubuntu-latest"') }}
     permissions:
       contents: read
       actions: read # the map of the earlier run
     env:
       OPP_REPL_COMMIT: ${{ needs.environment.outputs.opp_repl_commit }}
       RUN: ${{ needs.environment.outputs.run }}
+      SPLIT_COUNT: ${{ needs.environment.outputs.split_count || 1 }}
     steps:
-      - uses: actions/checkout@v6
-        with:
-          repository: omnetpp/omnetpp
-          path: omnetpp
-          ref: ${{ needs.environment.outputs.omnetpp_commit }}
       - uses: actions/checkout@v6
         with:
           path: inet
@@ -337,28 +388,27 @@ jobs:
           fetch-depth: 0
           filter: blob:none
           persist-credentials: false
+      - uses: ./inet/.github/actions/omnetpp
+        with:
+          ref: ${{ needs.environment.outputs.omnetpp_commit }}
       - uses: actions/download-artifact@v7
         if: needs.environment.outputs.run == 'update'
         with:
           name: test-map-for-update
           path: ${{ runner.temp }}/old-map
       - uses: actions/download-artifact@v7
-        # an update that selects no test has no records; the next step reports it
+        # an update has no records of a split that ran no test; the next step reports the records that it needs
         continue-on-error: true
         with:
-          name: test-map-records
+          pattern: test-map-records-*
           path: ${{ runner.temp }}/records
+          # each artifact holds the folder test-map-records-<split>: with merge-multiple, one artifact and more artifacts
+          # give the same folders (without it, download-artifact extracts a single artifact into the path itself)
+          merge-multiple: true
+      - uses: ./inet/.github/actions/packages
       - name: Write the test map
         id: write
         run: |
-          echo "::group::Installing packages"
-          sudo apt -o Acquire::Retries=10 update
-          sudo apt -o Acquire::Retries=10 install -y --no-install-recommends git wget curl ca-certificates \
-            make ccache clang lld gdb bison flex perl doxygen graphviz libxml2-dev zlib1g-dev \
-            libavcodec-dev libavformat-dev libavutil-dev libswresample-dev libz3-dev libopenscenegraph-dev \
-            python3 python3-venv jq
-          echo "::endgroup::"
-
           # the header of the map gives the environment of the jobs: the commits, the compiler and the features
           source $GITHUB_WORKSPACE/inet/_scripts/github/configure-omnetpp.sh
 
@@ -385,15 +435,23 @@ jobs:
           opp_checkout_test_baselines --load $INET_ROOT -p inet chart
           echo "::endgroup::"
 
-          args=(--records $RUNNER_TEMP/records)
-          build_tables=$RUNNER_TEMP/records/build-tables.json.gz
+          args=()
+          for split in $(seq 0 $((SPLIT_COUNT - 1))); do
+            if [ -d $RUNNER_TEMP/records/test-map-records-$split ]; then
+              args+=(--records $RUNNER_TEMP/records/test-map-records-$split)
+            elif [ "$RUN" = full ]; then
+              echo "error: no records of split $split; the full map needs the records of all splits" >&2
+              exit 1
+            fi
+          done
+          build_tables=$RUNNER_TEMP/records/test-map-records-0/build-tables.json.gz
           if [ ! -f $build_tables ]; then
             if [ "$RUN" = update ]; then
-              # the records job builds if the selection gives at least one test, which the sample almost always does
-              echo "The records job ran no test, so the run has no build tables and writes no map; the old map stays the newest map." >> $GITHUB_STEP_SUMMARY
+              # split 0 builds if the selection gives at least one test, which the sample almost always does
+              echo "Split 0 ran no test, so the run has no build tables and writes no map; the old map stays the newest map." >> $GITHUB_STEP_SUMMARY
               exit 0
             fi
-            echo "error: the records have no build tables" >&2
+            echo "error: split 0 has no build tables" >&2
             exit 1
           fi
           if [ "$RUN" = update ]; then

@@ -603,6 +603,23 @@ class INET_API TcpConnection : public SimpleModule
      */
     virtual uint32_t getFlightSize() const;
 
+    /**
+     * Records the slow-start threshold in the signal ssthresh, as a double. The threshold
+     * 0xFFFFFFFF stands for "no threshold" (RFC 5681 section 3.1: "arbitrarily high") and is
+     * recorded as inf; every other value is recorded unchanged. All changes of ssthresh are
+     * recorded through this function.
+     */
+    virtual void emitSsthresh(uint32_t ssthresh);
+
+    /**
+     * Linux tcp_is_cwnd_limited(): the sender uses the congestion window, so the window may
+     * grow (RFC 9438 section 5.8). In slow start (cwnd < ssthresh), cwnd counts as used while
+     * it is below twice the peak segments in flight of the current window of data, which is
+     * the limit of RFC 7661 section 4.4 (more than half of cwnd in use); in congestion
+     * avoidance, while that peak reaches cwnd, which is stricter than RFC 7661.
+     */
+    virtual bool isCwndLimited(uint32_t cwnd, uint32_t ssthresh) const;
+
     /** Utility: update window information (snd_wnd, snd_wl1, snd_wl2); true if it is a window update (duplicateAckWindowRule) */
     virtual bool updateWndInfo(const Ptr<const TcpHeader>& tcpHeader, bool doAlways = false);
 

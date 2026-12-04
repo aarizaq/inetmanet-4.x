@@ -22,7 +22,7 @@ its own explanation.
 
 The list has 51 entries. Seven are repaired: BD-0, BD-1, BD-2, BD-22 and BD-45 by commits of the catch-up, and BD-42
 and BD-50 by `858477687b` and `dd73c4376b` after it. This plan holds the 44 open entries. On 2026-11-25 the review of
-change R2 of [baseline-catch-up-defect-repairs.md](baseline-catch-up-defect-repairs.md) against the RFC found two
+change R2 of [baseline-catch-up-defect-repairs.md](../done/baseline-catch-up-defect-repairs.md) against the RFC found two
 more faults, and the maintainer added them as BD-51 and BD-52 ("yes to all of your questions"), so the list has 53
 entries. On 2026-11-26 the re-check of change R6 closed BD-35 and found two narrower faults, and the maintainer added
 them as BD-53 and BD-54 ("agreed"), so the list has 55 entries. On 2026-11-29 the preparation of change R18 found the
@@ -36,14 +36,24 @@ approve R17"), so the list has 60 entries. On 2026-12-01 the preparation of chan
 the maintainer added them as BD-60, BD-61 and BD-62 ("I approve this with your recommendations"), so the list has 63
 entries. On 2026-12-01 the preparation of change R21 found a fault of the reordering timer of RACK, and the maintainer
 added it as BD-63 ("I approve R21"), so the list has 64 entries. On 2026-12-01 the review of the direction of the repairs found six more, and the
-maintainer added them as BD-64 to BD-69 ("yes, we should do them"), so the list has 70 entries. The list itself is a file of
+maintainer added them as BD-64 to BD-69 ("yes, we should do them"), so the list has 70 entries. On 2026-12-02 the
+preparation of change R28 found two changes of ssthresh with no sample, and the maintainer added them as BD-70 ("yes,
+I approve"), so the list has 71 entries. On 2026-12-03 the analysis of change F2 of
+[baseline-catch-up-defect-repairs-follow-up.md](baseline-catch-up-defect-repairs-follow-up.md) found four more, and the
+maintainer added them as BD-71 to BD-74 ("I approve F2"), so the list has 75 entries. On 2026-12-03 the preview of
+change F6 found a gap of RACK at the cumulative ACK, and the maintainer added it as BD-75 ("yes I approve"), so the list
+has 76 entries. On 2026-12-03 the preview of change F7 found two faults of the tail loss probe and of Karn's rule, and
+the maintainer added them as BD-76 and BD-77 ("I approve all"), so the list has 78 entries. On 2026-12-04, at gate B of
+F5, F6 and F7, the stall that F6 shows in `examples/inet/bulktransfer` gave two more faults, and the maintainer kept F6
+back until the faults that it shows are repaired with it ("yes"), so BD-78 and BD-79 join and the list has 80 entries.
+The list itself is a file of
 the job copy of the catch-up (`evidence/defects.json`), outside git, so this plan gives the complete facts of each
 entry. The evidence of each step (logs, experiments, row differences) is in `evidence/steps/step-NNN/` of that job
 copy. The baseline commit of each step in `statistics` and `media` gives the explanation of the step.
 
 A check of master `d8a58564ee` on 2026-11-24 found BD-40 repaired before this list was written, BD-28 repaired, and
 the IEEE 802.11 part of BD-33 repaired. An entry that the check changed has a line "State (2026-11-24)". So 42 entries
-are open. The plan [baseline-catch-up-defect-repairs.md](baseline-catch-up-defect-repairs.md) repairs 27 of them: the
+are open. The plan [baseline-catch-up-defect-repairs.md](../done/baseline-catch-up-defect-repairs.md) repairs 27 of them: the
 entries outside IEEE 802.11 that are new since v4.7.0 or easy. Later commits of that day address BD-29 and BD-30
 (`bdd73c5a60`) and BD-31 (`ad34cc37dc`); their subsections of §3 describe them.
 
@@ -311,7 +321,7 @@ and a proposed check. "Step N" is the step of the catch-up that found the entry.
 #### BD-3: TCP does not record the initial cwnd and ssthresh
 
 - **State (2026-11-30):** repaired by `c1d5ede7d9`, on master on 2026-11-30 through the pull request #1524 (change R16
-  of [baseline-catch-up-defect-repairs.md](baseline-catch-up-defect-repairs.md)), with the protocol tests
+  of [baseline-catch-up-defect-repairs.md](../done/baseline-catch-up-defect-repairs.md)), with the protocol tests
   `Rfc5681InitialWindowRecorded.test` and its variants for `TcpTahoe`, `TcpWestwood`, `TcpVegas` and `TcpCubic`. Each
   flavour with a window publishes `cwnd` and `ssthresh` at the establishment. It moves 85 statistical tests
   (`statistics` `e4bd529b61`) and no fingerprint; the first `ssthresh` sample is the initial threshold, 4294967295 by
@@ -325,7 +335,7 @@ and a proposed check. "Step N" is the step of the catch-up that found the entry.
 
 #### BD-4: a window update counts as a duplicate ACK
 
-- **State (2026-11-27):** repaired by `e5e54f2661` (change R7 of [baseline-catch-up-defect-repairs.md](baseline-catch-up-defect-repairs.md)), on master on
+- **State (2026-11-27):** repaired by `e5e54f2661` (change R7 of [baseline-catch-up-defect-repairs.md](../done/baseline-catch-up-defect-repairs.md)), on master on
   2026-11-27, with the protocol tests `Rfc5681WindowUpdateNoDuplicateAck.test` and
   `Rfc5681SmallerWindowNoDuplicateAck.test` and the reviewer document
   `tests/protocol/tcp/window-update-no-duplicate-ack.md`. `~Tcp` takes any change of the window as a window update, as
@@ -345,7 +355,7 @@ and a proposed check. "Step N" is the step of the catch-up that found the entry.
 
 #### BD-5: `updateWndInfo()` lost its comment
 
-- **State (2026-11-24):** repaired by `519e772c16` (change R1 of [baseline-catch-up-defect-repairs.md](baseline-catch-up-defect-repairs.md)), on master on 2026-11-24.
+- **State (2026-11-24):** repaired by `519e772c16` (change R1 of [baseline-catch-up-defect-repairs.md](../done/baseline-catch-up-defect-repairs.md)), on master on 2026-11-24.
 - **Place:** [TcpConnection.h](../../src/inet/transportlayer/tcp/TcpConnection.h), `getFlightSize()` and
   `updateWndInfo()`. From `b2313324ef` (step 8).
 - **Fault:** the new comment of `getFlightSize()` is below the comment of `updateWndInfo()`. The documentation tool
@@ -357,7 +367,7 @@ and a proposed check. "Step N" is the step of the catch-up that found the entry.
 #### BD-6: `calculateSsthreshForRto()` repeats the formula of `calculateSsthresh()`
 
 - **State (2026-12-01):** repaired by `5be047aed2`, on master on 2026-12-01 through the pull request #1546 (change R20
-  of [baseline-catch-up-defect-repairs.md](baseline-catch-up-defect-repairs.md)), with the protocol tests
+  of [baseline-catch-up-defect-repairs.md](../done/baseline-catch-up-defect-repairs.md)), with the protocol tests
   `Rfc5681TimeoutThresholdSmss.test`, `Rfc5681FastRetransmitThresholdSmss.test` and
   `Rfc5681FastRetransmitThresholdSmssReno.test`. Both floors call `calculateSsthresh()`. It moves 8 fingerprint runs
   and 7 statistical tests (`statistics` `8160a3491c`). BD-60 and BD-61 take the other uses of `snd_mss`.
@@ -370,14 +380,14 @@ and a proposed check. "Step N" is the step of the catch-up that found the entry.
   result changes. That does not hold: the timestamp option is on each segment (`5118cd85ec`), so `snd_effmss` is 12
   bytes smaller in nearly every connection, and the floor is 2920 where it must be 2896.
 - **Baselines:** in the image of the CI before R16, 8 fingerprint runs and 7 statistical tests (§6.3, R20 of
-  [baseline-catch-up-defect-repairs.md](baseline-catch-up-defect-repairs.md)).
+  [baseline-catch-up-defect-repairs.md](../done/baseline-catch-up-defect-repairs.md)).
 - **Repair:** both functions call `calculateSsthresh()`, which counts `snd_effmss`.
 - **Check:** after a timeout and at the entry of a SACK recovery, the first `ssthresh` is `max(FlightSize/2, 2*SMSS)`
   with SMSS from the wire.
 
 #### BD-7: after an ECN-Echo at a cwnd of one MSS, new data leaves at once
 
-- **State (2026-11-27):** repaired by `bf536e41bb` (change R8 of [baseline-catch-up-defect-repairs.md](baseline-catch-up-defect-repairs.md)), on master on
+- **State (2026-11-27):** repaired by `bf536e41bb` (change R8 of [baseline-catch-up-defect-repairs.md](../done/baseline-catch-up-defect-repairs.md)), on master on
   2026-11-27, with the protocol tests `Rfc3168EceAtOneSegmentWaitsForTimer.test` and
   `Rfc3168EceAtTwoSegmentsSendsAtOnce.test` and the reviewer document `tests/protocol/tcp/ece-at-one-segment.md`. The wait
   starts only when cwnd is one segment at the ECN-Echo, before the halving; the new parameter
@@ -397,7 +407,7 @@ and a proposed check. "Step N" is the step of the catch-up that found the entry.
 
 #### BD-8: `TcpTahoe` takes ssthresh from cwnd, not from FlightSize
 
-- **State (2026-11-26):** repaired by `9facdcab8b` (change R5 of [baseline-catch-up-defect-repairs.md](baseline-catch-up-defect-repairs.md)), on master on 2026-11-26, with the protocol test `Rfc5681TahoeThresholdFlightSize.test` and the reviewer document `tests/protocol/tcp/tahoe-threshold-flight-size.md`. It moves the fingerprints of `examples/inet/tcpclientserver` `inet-tahoe` runs 1 to 6, and four ssthresh statistics of `inet-tahoe` run 0 (`statistics` `0f47b1d8b9`).
+- **State (2026-11-26):** repaired by `9facdcab8b` (change R5 of [baseline-catch-up-defect-repairs.md](../done/baseline-catch-up-defect-repairs.md)), on master on 2026-11-26, with the protocol test `Rfc5681TahoeThresholdFlightSize.test` and the reviewer document `tests/protocol/tcp/tahoe-threshold-flight-size.md`. It moves the fingerprints of `examples/inet/tcpclientserver` `inet-tahoe` runs 1 to 6, and four ssthresh statistics of `inet-tahoe` run 0 (`statistics` `0f47b1d8b9`).
 - **Place:** [TcpTahoe.cc](../../src/inet/transportlayer/tcp/flavours/TcpTahoe.cc) (line 107 at `bc39ec7571`). From
   `b1b214c002` (step 11).
 - **Fault:** `TcpTahoe` sets ssthresh to max(cwnd/2, 2*SMSS) at the third duplicate ACK and at a timeout. RFC 5681
@@ -413,7 +423,7 @@ and a proposed check. "Step N" is the step of the catch-up that found the entry.
 #### BD-9: `Rfc6675Recovery` tests `isLost(snd_una + 1)`
 
 - **State (2026-12-01):** repaired by `1d91b3d965`, on master on 2026-12-01 through the pull request #1546 (change R21
-  of [baseline-catch-up-defect-repairs.md](baseline-catch-up-defect-repairs.md)), with the protocol test
+  of [baseline-catch-up-defect-repairs.md](../done/baseline-catch-up-defect-repairs.md)), with the protocol test
   `Rfc6675RecoveryStepTwoAtSndUna.test`. It moves no stored result. BD-63 takes the reordering timer of RACK.
 - **Place:** [Rfc6675Recovery.cc](../../src/inet/transportlayer/tcp/flavours/Rfc6675Recovery.cc),
   `receivedDuplicateAck()`, line 332 (337 after R17). From `d6da042a42` (step 12).
@@ -431,7 +441,7 @@ and a proposed check. "Step N" is the step of the catch-up that found the entry.
 #### BD-10: the `unacked` vector keeps an old value during SACK recovery
 
 - **State (2026-12-01):** repaired by `3e44feca76`, on master on 2026-12-01 through the pull request #1541 (change R17
-  of [baseline-catch-up-defect-repairs.md](baseline-catch-up-defect-repairs.md)), with the protocol tests
+  of [baseline-catch-up-defect-repairs.md](../done/baseline-catch-up-defect-repairs.md)), with the protocol tests
   `Rfc6675RecoveryUnackedFollowsSends.test` and `Rfc6675RecoveryUnackedFollowsSendsDupthresh.test`. The recovery
   publishes `unacked` after each segment of new data of step (C) and of the Limited Transmit. It moves 23 statistical
   tests (`statistics` `e07b15e02d`) and no fingerprint. BD-59 takes the same gap at the tail loss probe.
@@ -465,7 +475,7 @@ and a proposed check. "Step N" is the step of the catch-up that found the entry.
 
 #### BD-13: `TcpReno.h` keeps the comment of a removed function
 
-- **State (2026-11-24):** repaired by `519e772c16` (change R1 of [baseline-catch-up-defect-repairs.md](baseline-catch-up-defect-repairs.md)), on master on 2026-11-24.
+- **State (2026-11-24):** repaired by `519e772c16` (change R1 of [baseline-catch-up-defect-repairs.md](../done/baseline-catch-up-defect-repairs.md)), on master on 2026-11-24.
 - **Place:** [TcpReno.h](../../src/inet/transportlayer/tcp/flavours/TcpReno.h). From `985edc2057` (step 15).
 - **Fault:** the commit removes `TcpReno::isInFastRecovery()` but keeps its comment. The comment is now above
   `public:` and describes a function that does not exist.
@@ -478,10 +488,10 @@ and a proposed check. "Step N" is the step of the catch-up that found the entry.
 - **State (2026-11-27):** the cause is the missing guard of RFC 6582 section 6 in `Rfc5681Recovery`, which `TcpReno`
   and `DcTcp` without SACK use: a fast retransmit in the go-back of a timeout. The burst is go-back retransmissions,
   which RFC 5681 section 3.1 allows, so the sentence below that no new segment can leave holds only for new data. Gate
-  A of change R9 of [baseline-catch-up-defect-repairs.md](baseline-catch-up-defect-repairs.md) decided to repair BD-14
+  A of change R9 of [baseline-catch-up-defect-repairs.md](../done/baseline-catch-up-defect-repairs.md) decided to repair BD-14
   alone, by the guard, at a timeout only; C16 does it.
 - **State (2026-11-28):** repaired by `bcf0735586` (change R9 of
-  [baseline-catch-up-defect-repairs.md](baseline-catch-up-defect-repairs.md)), on master on 2026-11-28 through the
+  [baseline-catch-up-defect-repairs.md](../done/baseline-catch-up-defect-repairs.md)), on master on 2026-11-28 through the
   pull request #1508, with the protocol test
   `Rfc6582RenoNoFastRetransmitAfterTimeout.test` and the reviewer document
   `tests/protocol/tcp/reno-no-fast-retransmit-after-timeout.md`. A timeout of `TcpReno` and `DcTcp` without SACK sets
@@ -505,7 +515,7 @@ and a proposed check. "Step N" is the step of the catch-up that found the entry.
 
 #### BD-15: the ACK of the SYN-ACK grows cwnd on the passive side
 
-- **State (2026-11-24):** open on master `d8a58564ee`. A pure ACK of the SYN-ACK does not reach the algorithm (`TcpConnectionRcvSegment.cc:1858` skips it in SYN_RCVD), so the fault occurs only when the ACK of the SYN-ACK carries data (`:750-756`). Change R11 of [baseline-catch-up-defect-repairs.md](baseline-catch-up-defect-repairs.md) repairs it.
+- **State (2026-11-24):** open on master `d8a58564ee`. A pure ACK of the SYN-ACK does not reach the algorithm (`TcpConnectionRcvSegment.cc:1858` skips it in SYN_RCVD), so the fault occurs only when the ACK of the SYN-ACK carries data (`:750-756`). Change R11 of [baseline-catch-up-defect-repairs.md](../done/baseline-catch-up-defect-repairs.md) repairs it.
 - **State (2026-11-29):** the re-check of R11 found that the effect of the 1 byte depends on the flavour on master.
   `TcpTahoe` and `TcpWestwood` grow cwnd by one SMSS at that ACK. `TcpNewReno`, `TcpReno` and `DcTcp` do not grow it,
   only because the cwnd-limited check of slow start (`f7ff78102b`, BD-18) holds the byte back; R15 removes that check
@@ -529,7 +539,7 @@ and a proposed check. "Step N" is the step of the catch-up that found the entry.
 
 #### BD-16: a wrong comment in `Rfc5681CongestionControl::congestionAvoidance()`
 
-- **State (2026-11-24):** repaired by `519e772c16` (change R1 of [baseline-catch-up-defect-repairs.md](baseline-catch-up-defect-repairs.md)), on master on 2026-11-24.
+- **State (2026-11-24):** repaired by `519e772c16` (change R1 of [baseline-catch-up-defect-repairs.md](../done/baseline-catch-up-defect-repairs.md)), on master on 2026-11-24.
 - **Place:** [Rfc5681CongestionControl.cc](../../src/inet/transportlayer/tcp/flavours/Rfc5681CongestionControl.cc).
   From `80357d0e09`; found at step 19.
 - **Fault:** the comment "cwnd is floored at 2*SMSS everywhere it is reduced" is wrong. A timeout sets cwnd to 1 MSS
@@ -541,8 +551,8 @@ and a proposed check. "Step N" is the step of the catch-up that found the entry.
 
 #### BD-17: `~Tcp` answers a repeated SYN in SYN_RCVD with a SYN-ACK
 
-- **State (2026-12-01):** repaired by `194c8bc9c4` on the branch `topic/baseline-catch-up-defect-repairs` (change R14
-  of [baseline-catch-up-defect-repairs.md](baseline-catch-up-defect-repairs.md)): the parameter
+- **State (2026-12-02):** repaired by `2239744d72`, on master on 2026-12-02 through the pull request #1551 (change R14
+  of [baseline-catch-up-defect-repairs.md](../done/baseline-catch-up-defect-repairs.md)): the parameter
   `resendSynAckForRepeatedSyn` selects the answer, and `Tcp.ned` lists the SYN-ACK as a deliberate deviation from the
   text of RFC 9293 3.10.7.4. The default keeps the SYN-ACK by the decision of the maintainer, against the repair that
   this entry proposed: the peer in SYN-SENT drops the plain ACK (RFC 9293 3.10.7.3), so the handshake would wait for
@@ -559,8 +569,8 @@ and a proposed check. "Step N" is the step of the catch-up that found the entry.
 
 #### BD-18: slow start of `~Tcp` has the limit of Linux `tcp_is_cwnd_limited()`
 
-- **State (2026-12-01):** repaired by `575cf29e36` on the branch `topic/baseline-catch-up-defect-repairs` (change R15
-  of [baseline-catch-up-defect-repairs.md](baseline-catch-up-defect-repairs.md)): the parameter `cwndLimitedSlowStart`
+- **State (2026-12-02):** repaired by `6a44294ba4`, on master on 2026-12-02 through the pull request #1551 (change R15
+  of [baseline-catch-up-defect-repairs.md](../done/baseline-catch-up-defect-repairs.md)): the parameter `cwndLimitedSlowStart`
   selects the limit, and `Tcp.ned` lists it as a deliberate deviation. The default keeps the limit by the decision of
   the maintainer (RFC 7661 section 4.4, Linux), against the repair that this entry proposed: the text of RFC 5681 lets
   a sender that the application or the receive window limits grow cwnd without a bound. No result moves.
@@ -601,7 +611,7 @@ and a proposed check. "Step N" is the step of the catch-up that found the entry.
 
 #### BD-21: held data waits for ever, because the override timer does not expire while segments arrive
 
-- **State (2026-11-25):** repaired by `54234c9502` (change R2 of [baseline-catch-up-defect-repairs.md](baseline-catch-up-defect-repairs.md)), on master on 2026-11-25, with the protocol tests and the reviewer document `tests/protocol/tcp/sws-override-timer.md`. No stored fingerprint or statistic moves.
+- **State (2026-11-25):** repaired by `54234c9502` (change R2 of [baseline-catch-up-defect-repairs.md](../done/baseline-catch-up-defect-repairs.md)), on master on 2026-11-25, with the protocol tests and the reviewer document `tests/protocol/tcp/sws-override-timer.md`. No stored fingerprint or statistic moves.
 - **Place:** `processWindowUpdate()` (from `40b842fc88`) and the persist timer. Shown by `6148d90738` (step 30).
 - **Fault:** RFC 9293 section 3.8.6.2.1, rule (4), gives the sender SWS avoidance an override timeout. The persist
   timer is the override timer while the window is open. But `processWindowUpdate()` treats each segment with
@@ -617,8 +627,8 @@ and a proposed check. "Step N" is the step of the catch-up that found the entry.
 
 #### BD-23: the override timeout is one RTO, so at least 1 s
 
-- **State (2026-11-25):** repaired by `8411e13607` and `4f05735a09` (change R2 of [baseline-catch-up-defect-repairs.md](baseline-catch-up-defect-repairs.md)), on master on 2026-11-25: the override timeout of `~Tcp` is the RTO held in 0.1 s to 1.0 s, and the parameter `swsOverrideAfterRto` keeps the RTO in `~LinuxTcp`. No stored fingerprint or statistic moves.
-- **State (2026-11-24):** open on master `d8a58564ee`. The first interval is at least `minRexmitTimeout`: 1 s in `~Tcp` and 200 ms in `~LinuxTcp`. Change R2 of [baseline-catch-up-defect-repairs.md](baseline-catch-up-defect-repairs.md) repairs it with BD-21.
+- **State (2026-11-25):** repaired by `8411e13607` and `4f05735a09` (change R2 of [baseline-catch-up-defect-repairs.md](../done/baseline-catch-up-defect-repairs.md)), on master on 2026-11-25: the override timeout of `~Tcp` is the RTO held in 0.1 s to 1.0 s, and the parameter `swsOverrideAfterRto` keeps the RTO in `~LinuxTcp`. No stored fingerprint or statistic moves.
+- **State (2026-11-24):** open on master `d8a58564ee`. The first interval is at least `minRexmitTimeout`: 1 s in `~Tcp` and 200 ms in `~LinuxTcp`. Change R2 of [baseline-catch-up-defect-repairs.md](../done/baseline-catch-up-defect-repairs.md) repairs it with BD-21.
 - **Place:** `startPersistTimer()`. From `6148d90738` (step 30).
 - **Fault:** RFC 9293 section 3.8.6.2.1: "The override timeout should be in the range 0.1 - 1.0 seconds." The persist
   timer starts at the RTO, and `minRexmitTimeout` is 1 s, so the override comes after 1 s or more. The RFC also
@@ -630,7 +640,7 @@ and a proposed check. "Step N" is the step of the catch-up that found the entry.
 #### BD-32: a data segment of 1 byte gets an ACK at once
 
 - **State (2026-11-28):** repaired by `2a2c1cdc28` (change R10 of
-  [baseline-catch-up-defect-repairs.md](baseline-catch-up-defect-repairs.md)), on master on 2026-11-28 through the
+  [baseline-catch-up-defect-repairs.md](../done/baseline-catch-up-defect-repairs.md)), on master on 2026-11-28 through the
   pull request #1508, with the protocol tests
   `Rfc9293OneByteSegmentDelayedAck.test` and `Rfc9293ZeroWindowProbeAckAtOnce.test` and the reviewer document
   `tests/protocol/tcp/one-byte-segment-delayed-ack.md`. The special case is deleted, and the expected trace of
@@ -651,7 +661,7 @@ and a proposed check. "Step N" is the step of the catch-up that found the entry.
 
 - **State (2026-12-01):** repaired by `0249caa2e1` and `0f486ad30e`, on master on 2026-12-01 through the pull
   request #1548 (change R19 of
-  [baseline-catch-up-defect-repairs.md](baseline-catch-up-defect-repairs.md)). The uses name `initialWindow` and
+  [baseline-catch-up-defect-repairs.md](../done/baseline-catch-up-defect-repairs.md)). The uses name `initialWindow` and
   `tcpEcnMode`, and the two parameters are gone. An ini file that still sets one gets the warning "configuration
   entry had no effect" of OMNeT++. No stored result moves.
 - **Place:** [Tcp.ned](../../src/inet/transportlayer/tcp/Tcp.ned): `increasedIWEnabled` and `ecnWillingness`. Found at
@@ -667,7 +677,7 @@ and a proposed check. "Step N" is the step of the catch-up that found the entry.
 
 #### BD-35: a loss that RACK found waits for a duplicate ACK, the RACK timer or the RTO
 
-- **State (2026-11-26):** **closed** by the re-check of change R6 of [baseline-catch-up-defect-repairs.md](baseline-catch-up-defect-repairs.md) on master
+- **State (2026-11-26):** **closed** by the re-check of change R6 of [baseline-catch-up-defect-repairs.md](../done/baseline-catch-up-defect-repairs.md) on master
   `f1670fb2e4`; the maintainer agreed. The fault does not hold as written. When an ACK marks a new loss,
   `rackDetectAndMarkLost()` arms the RACK timer with zero delay, and its handler `processRackReoTimeout()` calls
   `reoTimeout()` and `step4()` at the same time; this code is from `4b53fe828a` (2026-10-08), before step 50. And an
@@ -688,7 +698,7 @@ and a proposed check. "Step N" is the step of the catch-up that found the entry.
 
 #### BD-39: `TcpTahoe` and `TcpWestwood` start a second fast retransmit in the same window
 
-- **State (2026-11-26):** repaired by `8a687bf056` (change R5 of [baseline-catch-up-defect-repairs.md](baseline-catch-up-defect-repairs.md)), on master on 2026-11-26, with the protocol tests `Rfc6582TahoeOneFastRetransmitPerWindow.test` and `Rfc6582WestwoodOneFastRetransmitPerWindow.test` and the reviewer document `tests/protocol/tcp/one-fast-retransmit-per-window.md`. It moves the fingerprints of `examples/inet/tcpclientserver` `inet-tahoe` and `inet-westwood` runs 0, 2, 3, 5 and 6, and the statistics of both (`statistics` `bbd9999454`): `inet-tahoe` run 0 does 5 fast retransmits in place of 163, and `inet-westwood` run 0 gets 2 timeouts in place of 1. The numbers of `inet-westwood` above come from before `7beeb0dc88`.
+- **State (2026-11-26):** repaired by `8a687bf056` (change R5 of [baseline-catch-up-defect-repairs.md](../done/baseline-catch-up-defect-repairs.md)), on master on 2026-11-26, with the protocol tests `Rfc6582TahoeOneFastRetransmitPerWindow.test` and `Rfc6582WestwoodOneFastRetransmitPerWindow.test` and the reviewer document `tests/protocol/tcp/one-fast-retransmit-per-window.md`. It moves the fingerprints of `examples/inet/tcpclientserver` `inet-tahoe` and `inet-westwood` runs 0, 2, 3, 5 and 6, and the statistics of both (`statistics` `bbd9999454`): `inet-tahoe` run 0 does 5 fast retransmits in place of 163, and `inet-westwood` run 0 gets 2 timeouts in place of 1. The numbers of `inet-westwood` above come from before `7beeb0dc88`.
 - **Place:** `TcpTahoe::receivedDuplicateAck()` and `TcpWestwood::receivedDuplicateAck()`. Older than G; shown by
   `07722bc21b` (step 59).
 - **Fault:** the two flavours have no guard against a second fast retransmit in the same window. A third duplicate
@@ -726,7 +736,7 @@ and a proposed check. "Step N" is the step of the catch-up that found the entry.
 #### BD-51: data that TCP_CORK holds below the window waits as long as the cork stays set
 
 - **State (2026-11-25):** open. Added by the maintainer on 2026-11-25. Not in the scope of
-  [baseline-catch-up-defect-repairs.md](baseline-catch-up-defect-repairs.md) until a revision of that plan takes it.
+  [baseline-catch-up-defect-repairs.md](../done/baseline-catch-up-defect-repairs.md) until a revision of that plan takes it.
 - **Place:** `TcpAlgorithmBase::sendData()` and the cork timer
   ([TcpAlgorithmBase.cc](../../src/inet/transportlayer/tcp/flavours/TcpAlgorithmBase.cc)). From `6db7d1a459`
   (2026-10-13, "tcp: add: TCP_CORK and MSG_MORE, with the cork timer"), new since v4.7.0. Found by the review of R2
@@ -745,7 +755,7 @@ and a proposed check. "Step N" is the step of the catch-up that found the entry.
 #### BD-52: a retransmission timer that runs with nothing in flight delays the override timer
 
 - **State (2026-11-25):** open. Added by the maintainer on 2026-11-25. Not in the scope of
-  [baseline-catch-up-defect-repairs.md](baseline-catch-up-defect-repairs.md) until a revision of that plan takes it.
+  [baseline-catch-up-defect-repairs.md](../done/baseline-catch-up-defect-repairs.md) until a revision of that plan takes it.
 - **Place:** `TcpAlgorithmBase::sendData()`, the condition that starts the persist timer, and
   `TcpAlgorithmBase::processTimer()` ([TcpAlgorithmBase.cc](../../src/inet/transportlayer/tcp/flavours/TcpAlgorithmBase.cc)).
   From `e01c747832` (2026-10-09, "tcp: fix: no retransmission at a timeout with nothing in flight") and `6148d90738`
@@ -765,7 +775,7 @@ and a proposed check. "Step N" is the step of the catch-up that found the entry.
 #### BD-53: an INET receiver puts SACK blocks only on the first ACK after an out-of-order segment
 
 - **State (2026-11-26):** open. Added by the maintainer on 2026-11-26 ("agreed"). Not in the scope of
-  [baseline-catch-up-defect-repairs.md](baseline-catch-up-defect-repairs.md) until a revision of that plan takes it.
+  [baseline-catch-up-defect-repairs.md](../done/baseline-catch-up-defect-repairs.md) until a revision of that plan takes it.
 - **Place:** `TcpConnection::addSacks()` clears `snd_sack` after one segment
   ([TcpConnectionSackUtil.cc](../../src/inet/transportlayer/tcp/TcpConnectionSackUtil.cc)), and
   `TcpConnection::writeHeaderOptions()` adds SACK blocks only while `snd_sack` or `snd_dsack` is set
@@ -786,7 +796,7 @@ and a proposed check. "Step N" is the step of the catch-up that found the entry.
 #### BD-54: in a recovery, an ACK with data and new SACK information runs neither PRR nor step C
 
 - **State (2026-11-26):** open. Added by the maintainer on 2026-11-26 ("agreed"). Not in the scope of
-  [baseline-catch-up-defect-repairs.md](baseline-catch-up-defect-repairs.md) until a revision of that plan takes it.
+  [baseline-catch-up-defect-repairs.md](../done/baseline-catch-up-defect-repairs.md) until a revision of that plan takes it.
 - **Place:** `Rfc6675Recovery::isDuplicateAck()` asks for an ACK with no data
   ([Rfc6675Recovery.cc](../../src/inet/transportlayer/tcp/flavours/Rfc6675Recovery.cc)), and
   `TcpAlgorithmBase::countDuplicateAck()` calls `receivedDuplicateAck()` only for a duplicate ACK
@@ -1104,7 +1114,7 @@ and a proposed check. "Step N" is the step of the catch-up that found the entry.
 
 #### BD-49: copper and aluminium have NaN constants and wrong resistivities
 
-- **State (2026-11-26):** repaired by `b3757616e3` (change R4 of [baseline-catch-up-defect-repairs.md](baseline-catch-up-defect-repairs.md)), on master on 2026-11-26, with the unit tests `ObstacleLoss_DielectricCopper.test` and `ObstacleLoss_DielectricAluminium.test`. No stored fingerprint or statistic moves.
+- **State (2026-11-26):** repaired by `b3757616e3` (change R4 of [baseline-catch-up-defect-repairs.md](../done/baseline-catch-up-defect-repairs.md)), on master on 2026-11-26, with the unit tests `ObstacleLoss_DielectricCopper.test` and `ObstacleLoss_DielectricAluminium.test`. No stored fingerprint or statistic moves.
 - **Place:** [MaterialRegistry.cc](../../src/inet/environment/common/MaterialRegistry.cc). Older than G; found at
   step 91.
 - **Fault:** copper and aluminium have the relative permittivity and permeability NaN, and the resistivities 1.68 and
@@ -1119,7 +1129,7 @@ and a proposed check. "Step N" is the step of the catch-up that found the entry.
 
 #### BD-24: the queue length of the compound `REDQueue` of netperfmeter becomes negative
 
-- **State (2026-11-24):** open on master `d8a58564ee`. A code read finds the probable cause: the upper layer pushes through the gate `in`, which is connected to `red.in`, so `CompoundPacketQueueBase::pushPacket()` does not run and the compound emits no `packetPushStarted`, but the MAC pulls through the module, so the compound emits `packetPulled`. `queueLength` counts only the local signals of the compound (`CompoundPacketQueueBase.ned:33`). `RedDropperQueue` has the same connection. Change R12 of [baseline-catch-up-defect-repairs.md](baseline-catch-up-defect-repairs.md) checks the cause with a run and repairs it.
+- **State (2026-11-24):** open on master `d8a58564ee`. A code read finds the probable cause: the upper layer pushes through the gate `in`, which is connected to `red.in`, so `CompoundPacketQueueBase::pushPacket()` does not run and the compound emits no `packetPushStarted`, but the MAC pulls through the module, so the compound emits `packetPulled`. `queueLength` counts only the local signals of the compound (`CompoundPacketQueueBase.ned:33`). `RedDropperQueue` has the same connection. Change R12 of [baseline-catch-up-defect-repairs.md](../done/baseline-catch-up-defect-repairs.md) checks the cause with a run and repairs it.
 - **State (2026-11-29):** the run of R12 confirms the effect and corrects the mechanism and the scope. The network layer
   does not push: `Ipv4::sendPacketToNIC()` sends a message, and `cGate::deliver()` of OMNeT++ passes it through the gate
   `in` of the compound to the first submodule, so `pushPacket()` and `handleMessage()` of the compound never run. Each
@@ -1128,7 +1138,7 @@ and a proposed check. "Step N" is the step of the catch-up that found the entry.
   tests. A sender that calls `pushPacket()` of the compound counts right. Gate A of R12 approved the repair: the input
   gate of the compound counts the arrival. BD-56 and BD-57 take two older faults of the same class.
 - **State (2026-11-30):** repaired by `e9b409eb00`, on master on 2026-11-30 through the pull request #1516 (change R12
-  of [baseline-catch-up-defect-repairs.md](baseline-catch-up-defect-repairs.md)), with the queueing tests
+  of [baseline-catch-up-defect-repairs.md](../done/baseline-catch-up-defect-repairs.md)), with the queueing tests
   `CompoundQueue_2.test` and `CompoundQueue_3.test`. It moves 41 statistical tests (`statistics` `c8f363cc0f`) and no
   fingerprint: in `netperfmeter` `TraceFile-Udp`, `queueLength:last` goes from -3443 to 0.
 - **Place:** [netperfmeter.ned](../../examples/inet/netperfmeter/netperfmeter.ned) (in --> red.in, red.out --> fifo.in,
@@ -1179,7 +1189,7 @@ and a proposed check. "Step N" is the step of the catch-up that found the entry.
 #### BD-41: QUIC records two vectors with the same name
 
 - **State (2026-11-30):** repaired by `adfd99ce3b`, on master on 2026-11-30 through the pull request #1524 (change R13
-  of [baseline-catch-up-defect-repairs.md](baseline-catch-up-defect-repairs.md)), with the module test
+  of [baseline-catch-up-defect-repairs.md](../done/baseline-catch-up-defect-repairs.md)), with the module test
   `QuicUniqueVectorNames_1.test`. `Statistics` adds the result recorders once for each signal. It moves 1 statistical
   test (`statistics` `0e445c8692`) and no fingerprint: `DecreasingPmtuWithoutPtb` loses the 27 rows of its second
   vectors. Three other `dplpmtud` configurations lose exact copies only, so their stored files stay. BD-58 takes the
@@ -1203,7 +1213,7 @@ and a proposed check. "Step N" is the step of the catch-up that found the entry.
 
 #### BD-44: `VlanReqMapper` sends priority-tagged frames on untagged ports
 
-- **State (2026-11-26):** repaired by `5ea3dcb616` and `2138b73fc5` (change R3 of [baseline-catch-up-defect-repairs.md](baseline-catch-up-defect-repairs.md)), on master on 2026-11-26, with the protocol test `Ieee8021qVlanReqMapperUntaggedNoPriorityTag.test` and the reviewer document `tests/protocol/vlan/vlan-req-mapper-untagged.md`. The four configurations no longer set `forwardPcp = false`. No stored fingerprint or statistic moves.
+- **State (2026-11-26):** repaired by `5ea3dcb616` and `2138b73fc5` (change R3 of [baseline-catch-up-defect-repairs.md](../done/baseline-catch-up-defect-repairs.md)), on master on 2026-11-26, with the protocol test `Ieee8021qVlanReqMapperUntaggedNoPriorityTag.test` and the reviewer document `tests/protocol/vlan/vlan-req-mapper-untagged.md`. The four configurations no longer set `forwardPcp = false`. No stored fingerprint or statistic moves.
 - **Place:** [VlanReqMapper.cc](../../src/inet/linklayer/vlan/VlanReqMapper.cc) `processPacket()`, and
   [PacketDirectionReverser.ned](../../src/inet/linklayer/ethernet/common/PacketDirectionReverser.ned)
   (`forwardPcp = true` by default). From `4a63e09916` (2023-01-17, older than G); found at step 78 (`688c3d74f2`) from
@@ -1244,7 +1254,7 @@ and a proposed check. "Step N" is the step of the catch-up that found the entry.
 #### BD-36: `examples/inet/shutdownrestart` maps no random stream
 
 - **State (2026-11-29):** repaired by `dfc4f042f4`, on master on 2026-11-30 through the pull request #1516 (change R18
-  of [baseline-catch-up-defect-repairs.md](baseline-catch-up-defect-repairs.md)): `[General]` sets `num-rngs = 3` and
+  of [baseline-catch-up-defect-repairs.md](../done/baseline-catch-up-defect-repairs.md)): `[General]` sets `num-rngs = 3` and
   gives the application of each client a stream of its own. With it, neither a change of the timing (R10) nor a change
   of the draws of one client changes the values of the other client. It moves 9 fingerprint runs and the statistics of
   `Ping`, `TCP` and `TcpLwip` (`statistics` `44d06bde86`). BD-55 takes the same fault in `nclients`.
@@ -1262,7 +1272,7 @@ and a proposed check. "Step N" is the step of the catch-up that found the entry.
 #### BD-55: `examples/inet/nclients` and `examples/ipv6/nclients` map no random stream
 
 - **State (2026-11-29):** open. Found by change R10 of
-  [baseline-catch-up-defect-repairs.md](baseline-catch-up-defect-repairs.md) and named at the gate A of R18; a later
+  [baseline-catch-up-defect-repairs.md](../done/baseline-catch-up-defect-repairs.md) and named at the gate A of R18; a later
   change of that plan repairs it.
 - **Place:** the ini files of [examples/inet/nclients](../../examples/inet/nclients) and
   [examples/ipv6/nclients](../../examples/ipv6/nclients).
@@ -1279,7 +1289,7 @@ and a proposed check. "Step N" is the step of the catch-up that found the entry.
 #### BD-56: a compound queue does not count a packet that a submodule drops
 
 - **State (2026-11-29):** left out; found by the preparation of change R12 of
-  [baseline-catch-up-defect-repairs.md](baseline-catch-up-defect-repairs.md) (N1) and added by the maintainer at its
+  [baseline-catch-up-defect-repairs.md](../done/baseline-catch-up-defect-repairs.md) (N1) and added by the maintainer at its
   gate A. It waits for a revision of that plan.
 - **Place:** [CompoundPacketQueueBase.ned](../../src/inet/queueing/queue/CompoundPacketQueueBase.ned) and
   `CompoundPacketQueueBase.cc`: `queueLength` counts only the local signals of the compound, and the `packetDropped` of a
@@ -1307,7 +1317,7 @@ and a proposed check. "Step N" is the step of the catch-up that found the entry.
 #### BD-58: three QUIC signals exist once for each process, not for each connection
 
 - **State (2026-11-30):** left out; found by the preparation of change R13 of
-  [baseline-catch-up-defect-repairs.md](baseline-catch-up-defect-repairs.md) and added by the maintainer at its gate
+  [baseline-catch-up-defect-repairs.md](../done/baseline-catch-up-defect-repairs.md) and added by the maintainer at its gate
   A. It waits for a revision of that plan.
 - **Place:** [Connection.cc](../../src/inet/transportlayer/quic/Connection.cc) line 398 (`totalRcvAppData`, with a
   `static` byte counter of the whole process) and
@@ -1330,7 +1340,7 @@ and a proposed check. "Step N" is the step of the catch-up that found the entry.
 #### BD-59: a tail loss probe of new data does not publish `unacked`
 
 - **State (2026-11-30):** left out; found by the preparation of change R17 of
-  [baseline-catch-up-defect-repairs.md](baseline-catch-up-defect-repairs.md) and added by the maintainer at its gate
+  [baseline-catch-up-defect-repairs.md](../done/baseline-catch-up-defect-repairs.md) and added by the maintainer at its gate
   A. It waits for a revision of that plan.
 - **Place:** `TcpConnection::sendTlpProbe()` ([TcpConnectionUtil.cc](../../src/inet/transportlayer/tcp/TcpConnectionUtil.cc)
   line 2457), the probe of new data.
@@ -1345,7 +1355,7 @@ and a proposed check. "Step N" is the step of the catch-up that found the entry.
 #### BD-60: other TCP flavours count `snd_mss` where RFC 5681 means SMSS
 
 - **State (2026-12-01):** left out; found by the preparation of change R20 of
-  [baseline-catch-up-defect-repairs.md](baseline-catch-up-defect-repairs.md) and added by the maintainer at its gate
+  [baseline-catch-up-defect-repairs.md](../done/baseline-catch-up-defect-repairs.md) and added by the maintainer at its gate
   A. It waits for a revision of that plan.
 - **Place:** the floor of the ssthresh in `TcpTahoe.cc:135`, `TcpWestwood.cc:114-115`, `TcpVegas.cc:82` and
   `DcTcp.cc:82`; `TcpClassicAlgorithmBase::calculateSsthreshForEce()` (`TcpClassicAlgorithmBase.h:72`); the loss
@@ -1376,7 +1386,7 @@ and a proposed check. "Step N" is the step of the catch-up that found the entry.
 #### BD-62: the ACK of a FIN that went alone ends a SACK recovery with a failed assertion
 
 - **State (2026-12-01):** repaired by `67e0ec8fed`, on master on 2026-12-01 through the pull request #1546 (change R22
-  of [baseline-catch-up-defect-repairs.md](baseline-catch-up-defect-repairs.md)), with the protocol test
+  of [baseline-catch-up-defect-repairs.md](../done/baseline-catch-up-defect-repairs.md)), with the protocol test
   `Rfc6675FinAckedInRecovery.test`; found by the preparation of change R20 and added by the maintainer at its gate A.
   It moves no stored result.
 - **Place:** `Rfc6675Recovery::stepA()`
@@ -1394,7 +1404,7 @@ and a proposed check. "Step N" is the step of the catch-up that found the entry.
 #### BD-63: the reordering timer of RACK presumes lost the retransmission that the same ACK sent
 
 - **State (2026-12-01):** left out; found by the preparation of change R21 of
-  [baseline-catch-up-defect-repairs.md](baseline-catch-up-defect-repairs.md) and added by the maintainer at its gate
+  [baseline-catch-up-defect-repairs.md](../done/baseline-catch-up-defect-repairs.md) and added by the maintainer at its gate
   A. It waits for a revision of that plan.
 - **Place:** the reordering timer of RACK in
   [Rfc6675Recovery.cc](../../src/inet/transportlayer/tcp/flavours/Rfc6675Recovery.cc), `rackDetectAndMarkLost()` with
@@ -1411,7 +1421,10 @@ and a proposed check. "Step N" is the step of the catch-up that found the entry.
 
 #### BD-64: `TcpCubic` grows cwnd in congestion avoidance for a flow that the application limits
 
-- **State (2026-12-01):** in scope as change R23; found by the review of the direction of [baseline-catch-up-defect-repairs.md](baseline-catch-up-defect-repairs.md) §6.4 on 2026-12-01.
+- **State (2026-12-01):** in scope as change R23; found by the review of the direction of [baseline-catch-up-defect-repairs.md](../done/baseline-catch-up-defect-repairs.md) §6.4 on 2026-12-01.
+- **State (2026-12-02):** repaired by `40bb5d810d`, on master on 2026-12-02 through the pull request #1558 (change R23):
+  `TcpCubic` grows cwnd in congestion avoidance only while the sender uses it, and the time t of its curve skips each
+  idle period and each hold (RFC 9438 section 4.2).
 - **Place:** `TcpCubic::congestionAvoidance()` ([TcpCubic.cc](../../src/inet/transportlayer/tcp/flavours/TcpCubic.cc)
   line 175). `TcpCubic::slowStart()` has the gate of `f7ff78102b` (line 167); congestion avoidance has none.
 - **Fault:** RFC 9438 section 5.8: "CUBIC does not increase the congestion window if a flow is application limited".
@@ -1422,7 +1435,10 @@ and a proposed check. "Step N" is the step of the catch-up that found the entry.
 
 #### BD-65: the congestion avoidance of the Reno family grows a window that the sender does not use
 
-- **State (2026-12-01):** in scope as change R24; found by the review of the direction of [baseline-catch-up-defect-repairs.md](baseline-catch-up-defect-repairs.md) §6.4 on 2026-12-01.
+- **State (2026-12-01):** in scope as change R24; found by the review of the direction of [baseline-catch-up-defect-repairs.md](../done/baseline-catch-up-defect-repairs.md) §6.4 on 2026-12-01.
+- **State (2026-12-02):** repaired by `3fb3df775e`, on master on 2026-12-02 through the pull request #1562 (change R24):
+  a new parameter `cwndLimitedCongestionAvoidance`, true by default, gives the congestion avoidance of `TcpReno`,
+  `TcpNewReno` and `DcTcp` the check of Linux; `LegacyTcp` sets it false.
 - **Place:** `Rfc5681CongestionControl::congestionAvoidance()`
   ([Rfc5681CongestionControl.cc](../../src/inet/transportlayer/tcp/flavours/Rfc5681CongestionControl.cc)).
 - **Fault:** the decision of R15 keeps the limit of an unused window in slow start, but congestion avoidance still
@@ -1434,7 +1450,10 @@ and a proposed check. "Step N" is the step of the catch-up that found the entry.
 
 #### BD-66: `cwndLimitedSlowStart` does not reach `TcpTahoe`, `TcpWestwood` and `TcpVegas`
 
-- **State (2026-12-01):** in scope as change R25; found by the review of the direction of [baseline-catch-up-defect-repairs.md](baseline-catch-up-defect-repairs.md) §6.4 on 2026-12-01.
+- **State (2026-12-01):** in scope as change R25; found by the review of the direction of [baseline-catch-up-defect-repairs.md](../done/baseline-catch-up-defect-repairs.md) §6.4 on 2026-12-01.
+- **State (2026-12-02):** repaired by `582513d358`, on master on 2026-12-02 through the pull request #1562 (change R25):
+  `TcpTahoe`, `TcpWestwood` and `TcpVegas` take the check of `cwndLimitedSlowStart` and of
+  `cwndLimitedCongestionAvoidance`, each in its phase.
 - **Place:** the slow start of `TcpTahoe`, `TcpWestwood` and `TcpVegas`.
 - **Fault:** their slow start grows cwnd with no gate with either value of the parameter, and `Tcp.ned` names only
   `TcpReno`, `TcpNewReno` and `DcTcp` for it.
@@ -1444,7 +1463,7 @@ and a proposed check. "Step N" is the step of the catch-up that found the entry.
 
 #### BD-67: `LegacyTcp` does not hold the defaults of INET 4.7 that its header names
 
-- **State (2026-12-01):** repaired by `7021a050c3` on the branch `topic/baseline-catch-up-defect-repairs` (change R26):
+- **State (2026-12-02):** repaired by `23e2f2b622`, on master on 2026-12-02 through the pull request #1551 (change R26):
   the maintainer chose the old values of the changed defaults as the role of `LegacyTcp`, and its header says it.
 - **Place:** [LegacyTcp.ned](../../src/inet/transportlayer/tcp/LegacyTcp.ned).
 - **Fault:** its header says that it holds "the defaults that ~Tcp had before it took the defaults of the RFCs", and
@@ -1456,7 +1475,7 @@ and a proposed check. "Step N" is the step of the catch-up that found the entry.
 
 #### BD-68: R5 and R9 cite RFC 6582 section 6 for the guard of section 4
 
-- **State (2026-12-01):** repaired by `d3e35c769f` on the branch `topic/baseline-catch-up-defect-repairs` (change R27):
+- **State (2026-12-02):** repaired by `40c9ac6c79`, on master on 2026-12-02 through the pull request #1551 (change R27):
   15 citations in 11 files cite section 4.
 - **Place:** `TcpTahoe.cc:117`, `TcpWestwood.cc:229`, `Rfc5681Recovery.h:25,40`, `Rfc5681Recovery.cc:23,31,98`, the
   three `Rfc6582*.test` files, `tests/protocol/tcp/reno-no-fast-retransmit-after-timeout.md`,
@@ -1470,7 +1489,12 @@ and a proposed check. "Step N" is the step of the catch-up that found the entry.
 
 #### BD-69: the first `ssthresh` sample is the "infinite" 4294967295
 
-- **State (2026-12-01):** in scope as change R28; found by the review of the direction of [baseline-catch-up-defect-repairs.md](baseline-catch-up-defect-repairs.md) §6.4 on 2026-12-01.
+- **State (2026-12-01):** in scope as change R28; found by the review of the direction of [baseline-catch-up-defect-repairs.md](../done/baseline-catch-up-defect-repairs.md) §6.4 on 2026-12-01.
+- **State (2026-12-02):** the design of R28 is approved: each sample of ssthresh is a `double`, and 4294967295 is
+  recorded as `inf`, through one function `TcpConnection::emitSsthresh()`.
+- **State (2026-12-02):** repaired by `603f390519`, on master on 2026-12-02 through the pull request #1558 (change R28),
+  with the statistics `a70dcd94`: the maximum of the vector is `inf`; its sum and mean are `nan`, a fault of OMNeT++
+  (`NeumaierSum`) that a later change repairs.
 - **Place:** the record of the initial values of R16 (`TcpAlgorithmBase.cc`, `TcpClassicAlgorithmBase.cc`).
 - **Fault:** a connection records the initial ssthresh, 4294967295, at the establishment. In 2534 of 2663 connections
   of the stored runs it is the only `ssthresh` sample, so the max, mean, sum and stddev of `ssthresh` mean nothing;
@@ -1478,6 +1502,168 @@ and a proposed check. "Step N" is the step of the catch-up that found the entry.
 - **Baselines:** the 85 statistical tests of R16.
 - **Repair:** to choose: record no `ssthresh` sample while it is the initial value, or keep it.
 - **Check:** the statistics of `ssthresh` of a connection with no loss.
+
+#### BD-70: two changes of ssthresh have no sample
+
+- **State (2026-12-02):** in scope as a part of change R28; found by the preparation of R28 on 2026-12-02.
+- **State (2026-12-02):** repaired by `603f390519`, on master on 2026-12-02 through the pull request #1558 (change R28):
+  the exit of HyStart and the floor of `TcpWestwood` after a timeout record their sample. No stored value moves.
+- **Place:** the exit of HyStart, `TcpCubic.cc:367`; the floor after a timeout, `TcpWestwood::processRexmitTimer()`
+  (`TcpWestwood.cc:113-115`).
+- **Fault:** the exit of HyStart sets ssthresh to cwnd and records no sample. `TcpWestwood` records the threshold of
+  `recalculateSlowStartThreshold()` and then raises it to 2*SMSS with no sample, so the record shows a value that the
+  connection never used.
+- **Baselines:** no stored run enables HyStart (`hystartEnabled` is off by default); the runs of `TcpWestwood` with a
+  timeout where the computed threshold is below 2*SMSS.
+- **Repair:** each change of ssthresh records its sample, with the value that the connection uses.
+- **Check:** a test for each place.
+
+#### BD-71: an ACK that marks a loss sends new data before the recovery starts
+
+- **State (2026-12-03):** in scope as change F6 of
+  [baseline-catch-up-defect-repairs-follow-up.md](baseline-catch-up-defect-repairs-follow-up.md); found by the analysis
+  of F2 on 2026-12-02.
+- **Place:** `Rfc6675Recovery::rackDetectAndMarkLost()` arms the reordering timer of RACK with zero delay
+  (`Rfc6675Recovery.cc:729-743`); the timer enters the recovery (`TcpConnectionBase.cc:651-667`,
+  `Rfc6675Recovery.cc:973-984`); the ACK sends new data by `sendData()` first (`TcpClassicAlgorithmBase.cc:154`).
+- **Fault:** with RACK, the default, an ACK of new data that marks a segment lost first sends new data by the count of
+  the bytes in flight, and the recovery starts only at the zero-delay timer after it. Linux enters the recovery inside
+  the same ACK (`tcp_ack()` → `tcp_fastretrans_alert()` → `tcp_xmit_recovery()`), before it sends; RFC 6675 section 5
+  and RFC 5681 section 4.3 start the recovery at that ACK too.
+- **Baselines:** 23 of the 25 stored runs that F2 moves first differ at such an ACK; the repair moves them with either
+  count.
+- **State (2026-12-03):** gate A of F6 approved the repair for RACK only ("yes I approve"); an ACK of new data with the
+  loss detection of DupThresh belongs to BD-74.
+- **State (2026-12-04):** F6 is kept back at gate B ("yes"): with F6, the server `conn-19` of `bulktransfer`
+  `inet__inet` stalls from 9.65 s to its timeout at 10.65 s, and four stored runs get more timeouts. The order of F6 is
+  correct; the stall comes from BD-75 and BD-78, which the new data of the wrong order hid. F6 lands later, together with
+  their repair (and BD-79 if the maintainer decides so), so that no run gets worse.
+- **Repair:** an ACK that marks a loss enters the recovery before it sends new data.
+- **Check:** an ACK of new data that marks a loss sends no new data before the retransmission of the lost segment.
+
+#### BD-72: the SACK option is refused in CLOSE_WAIT, CLOSING and LAST_ACK
+
+- **State (2026-12-03):** in scope as change F5 of the follow-up plan; found by the analysis of F2 on 2026-12-03.
+- **State (2026-12-03):** gate A of F5 approved ("I approve all").
+- **State (2026-12-04):** repaired by `b729f87240` on the branch `topic/baseline-catch-up-defect-repairs` (change
+  F5): the SACK option is processed in the seven states in which the ACK is processed.
+- **Place:** `Rfc6675Recovery::processSACKOption()` (`Rfc6675Recovery.cc:427-432`); in INET 4.5 already
+  (`TcpConnectionSackUtil.cc:44-47` at v4.5.0).
+- **Fault:** the SACK option is processed only in SYN_RCVD, ESTABLISHED, FIN_WAIT_1 and FIN_WAIT_2. A connection that
+  still sends data in CLOSE_WAIT, CLOSING or LAST_ACK gets no SACK information, so RACK marks no loss, the recovery never
+  starts, and each loss waits for a retransmission timeout. RFC 9293 section 3.10.7.4 processes the ACK in CLOSE-WAIT
+  "as for the ESTABLISHED state", and Linux tags SACK in every synchronized state.
+- **Baselines:** `examples/ethernet/arptest2` (5 timeouts of the server in CLOSE_WAIT in its stored baseline); with the
+  count of Linux, no other stored TCP run moves.
+- **Repair:** process the SACK option in every state in which data can be in flight.
+- **Check:** a sender in CLOSE_WAIT that loses a segment repairs it in a SACK recovery, with no timeout.
+
+#### BD-73: the tail loss probe of a FIN that went with data resends only the FIN
+
+- **State (2026-12-03):** in scope as change F7 of the follow-up plan; found by the analysis of F2 on 2026-12-03.
+- **State (2026-12-03):** gate A of F7 approved ("I approve all"), with a hook that keeps Karn's rule for this probe
+  only; the general rule is BD-76.
+- **State (2026-12-04):** repaired by `57c4ab5ed9` on the branch `topic/baseline-catch-up-defect-repairs` (change
+  F7, on F5 without F6): the probe of a FIN with data sends the last segment again with its data and the FIN.
+- **Place:** `TcpConnection::sendTlpProbe()` (`TcpConnectionUtil.cc:2467-2480`).
+- **Fault:** when the last segment carried data and the FIN, the probe resends a bare FIN, so the missing data stays
+  missing and the sender waits for its timeout. Linux merges the FIN into the last segment (`tcp_send_fin()`) and its
+  probe resends that segment with its data.
+- **Baselines:** `examples/ethernet/arptest` (the client waits for its timeout at 2.40 s).
+- **Repair:** the probe of such a FIN resends the last segment with its data and the FIN.
+- **Check:** a lost last segment with data and FIN is repaired by the probe, with no timeout.
+
+#### BD-74: with SACK, an ACK that moves SND.UNA and carries new SACK information is no duplicate ACK
+
+- **State (2026-12-03):** open; the maintainer decides it later (gate A of F2 of the follow-up plan).
+- **Place:** `Rfc6675Recovery::isDuplicateAck()` (`Rfc6675Recovery.cc:37-40`).
+- **Fault:** RFC 6675 section 2 counts an ACK that carries new SACK information as a duplicate ACK "even if it carries new
+  data, changes the advertised window, or moves the cumulative acknowledgment point"; INET counts it only when it does
+  not move SND.UNA, so steps (1) to (3) of section 5 do not run for it.
+- **Baselines:** to measure.
+- **Repair:** to decide.
+- **Check:** to decide.
+
+#### BD-75: RACK takes no reference from a segment that only the cumulative ACK acknowledges
+
+- **State (2026-12-03):** open; found by the preview of F6 of the follow-up plan, and added by the maintainer at gate A
+  of F6 ("yes I approve"); analyzed separately, after F2.
+- **Place:** `Rfc6675Recovery::rackDetectAndMarkLost()` advances the reference of RACK only from SACKed regions
+  (`Rfc6675Recovery.cc:617-648`), and `processSACKOption()` calls it only for an ACK with new SACK information
+  (`Rfc6675Recovery.cc:567-570`).
+- **Fault:** RFC 8985 section 6.2 step 2 updates the reference "for each Segment newly acknowledged, cumulatively or
+  selectively", and Linux `tcp_clean_rtx_queue()` calls `tcp_rack_advance()` for the segments that the cumulative ACK
+  acknowledges. In INET, a partial ACK without SACK blocks in a recovery advances no reference and runs no detection,
+  so a lost tail behind it waits for the retransmission timeout.
+- **Baselines:** `examples/inet/bulktransfer` `inet__inet`, server `conn-19` at 9.55 s with F6 (a partial ACK at
+  9.65 s, then the timeout at 10.65 s). A scratch repair (step 2 for the cumulative ACK, and the detection on each ACK
+  in a recovery) removes 2 of the 3 timeouts that F6 adds there, but adds timeouts in `inet_inet_2a`, `inet_inet_2b`
+  and `arptest` (the preview report of F6, `runs/f6/scratch-seven-runs.txt`).
+- **State (2026-12-04):** joins F6, which is kept back until this entry and BD-78 are repaired with it ("yes").
+- **Repair:** to decide: step 2 of RFC 8985 for the cumulatively acknowledged segments, as Linux.
+- **Check:** a lost tail behind a partial ACK without SACK blocks is repaired by RACK, with no timeout.
+
+#### BD-76: the RTT measurement ends only at the retransmission timeout, so Karn's rule breaks at other retransmissions
+
+- **State (2026-12-03):** open; found by the preview of F7 of the follow-up plan, and added by the maintainer at gate A
+  of F5 and F7 ("I approve all"); decided later.
+- **Place:** `TcpAlgorithmBase::rexmitTimerExpired()` ends the measurement (`TcpAlgorithmBase.cc:450`); no other
+  retransmission does, and `TcpAlgorithmBase::segmentRetransmitted()` does not (`TcpAlgorithmBase.cc:1204-1208`).
+- **Fault:** RFC 6298 section 3: "RTT samples MUST NOT be made using segments that were retransmitted". Without the
+  timestamp option, a fast retransmit or the tail loss probe of a tail without a FIN sends a timed segment again, and its
+  ACK gives a sample from the first copy. A scratch run of the probe gave a sample of 800 ms
+  (`runs/f5-f7/data/scratch-karn-no-fin-probe.log`); the fast retransmit follows from the code and has no run yet. F7 ends
+  the measurement for the probe of a FIN with data only, by the hook `TcpAlgorithm::cancelRttMeasurement()`.
+- **Baselines:** to measure; a general repair moves the runs without SACK and without timestamps that retransmit, such
+  as `examples/inet/ber`, `tcpwindowscale`, `redmarker`, `dctcp` and `extserver`.
+- **Repair:** to decide: end the measurement at each retransmission of a timed byte, as Linux takes no RTT sample from a
+  retransmitted segment (`FLAG_RETRANS_DATA_ACKED`).
+- **Check:** a fast retransmit and a probe without timestamps give no RTT sample.
+
+#### BD-77: the tail loss probe takes snd_mss, not snd_effmss
+
+- **State (2026-12-03):** open; found by the preview of F7 of the follow-up plan, and added by the maintainer at gate A
+  of F5 and F7 ("I approve all"); decided later.
+- **Place:** `TcpConnection::sendTlpProbe()`, the last segment (`TcpConnectionUtil.cc:2486-2507` after F7).
+- **Fault:** the probe sends the last `snd_mss` bytes, but with the timestamp option a segment holds only `snd_effmss`
+  bytes, so with a full-size tail and an earlier unacknowledged segment `sendSegment()` cuts it at the original boundary
+  and the probe sends only the last bytes of the segment before: a scratch run sent a probe of 12 bytes
+  (`runs/f5-f7/data/scratch-probe-full-sized-tail-no-fin.log`).
+- **Baselines:** to measure.
+- **Repair:** to decide: the probe takes the last segment that the connection sent, as Linux retransmits the last skb.
+- **Check:** the probe of a full-size tail with the timestamp option sends that whole segment.
+
+#### BD-78: PRR counts in bytes, so a budget below one segment sends nothing
+
+- **State (2026-12-04):** open; found at gate B of F5, F6 and F7 of the follow-up plan, and added by the maintainer when
+  F6 was kept back ("yes"); joins F6.
+- **Place:** `Rfc6675Recovery::prrCwndReduction()` (`Rfc6675Recovery.cc:762-797`): "All quantities are in bytes (Linux
+  counts packets)".
+- **Fault:** in the proportional phase, `sndcnt` is rounded up to a byte, so it can be a part of a segment, and the
+  connection sends no segment for that ACK. Linux `tcp_cwnd_reduction()` does the same division in packets, so a part of
+  a packet rounds up to one whole packet. In `bulktransfer` `inet__inet` with F6 (server `conn-19`, partial ACK at
+  9.6516894 s: pipe 7240, ssthresh 5792, prrDelivered 5792, prrOut 1448, priorCwnd 13354), INET gives 1065 bytes and
+  sends nothing; Linux, with 5, 4, 4, 1 and 9 packets, gives 1 packet, whose new data would bring back the SACK that lets
+  RACK find the lost tail (`runs/f6/bulktransfer-inet__inet-server-conn19-stall.txt` of the follow-up evidence).
+- **Baselines:** to measure; every run with SACK recovery and PRR can move.
+- **Repair:** to decide: compute `sndcnt` in segments of `snd_mss`, as Linux.
+- **Check:** a partial ACK whose budget is a part of a segment sends one segment.
+
+#### BD-79: the restart after an idle period cuts cwnd while data is outstanding
+
+- **State (2026-12-04):** open; found at gate B of F5, F6 and F7 of the follow-up plan; the maintainer decides later
+  whether it joins F6.
+- **Place:** `TcpAlgorithmBase::sendData()` (`TcpAlgorithmBase.cc:712-721`); `time_last_data_sent` is set for new data
+  (`TcpAlgorithmBase.cc:1194`) and at the retransmission timeout (`:482`), not at a fast retransmit
+  (`segmentRetransmitted()`, `:1204-1208`).
+- **Fault:** the restart window of RFC 5681 section 4.1 applies when the connection "has not sent data in an interval
+  exceeding the retransmission timeout". INET applies it also while a recovery has data outstanding and only waits for
+  its timeout, and it does not count a fast retransmit as sent data. Linux restarts only with no packet out
+  (`tcp_slow_start_after_idle_check()`: `tp->packets_out` returns). In `bulktransfer` `inet__inet` with F6, cwnd falls
+  from 8305 to 4380 at 10.4878 s, during the stall.
+- **Baselines:** to measure.
+- **Repair:** to decide: restart only when no data is outstanding, as Linux.
+- **Check:** a recovery that waits for its timeout keeps cwnd until the timeout.
 
 ## 5. What this plan does not establish
 

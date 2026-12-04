@@ -243,7 +243,7 @@ void Rfc6675Recovery::step4()
     uint32_t priorCwnd = state->snd_cwnd;
     state->ssthresh = state->snd_cwnd = conn->getTcpAlgorithmForUpdate()->calculateSsthreshForFastRecovery();
     conn->emit(cwndSignal, state->snd_cwnd);
-    conn->emit(ssthreshSignal, state->ssthresh);
+    conn->emitSsthresh(state->ssthresh);
 
     // RFC 6937: from here on the sending rate is paced by PRR rather than by the
     // reduced cwnd above; snapshot the pre-reduction cwnd and reset the counters.
@@ -424,8 +424,15 @@ bool Rfc6675Recovery::processSACKOption(const Ptr<const TcpHeader>& tcpHeader, c
         return false;
     }
 
-    if (conn->getFsmState() != TCP_S_SYN_RCVD && conn->getFsmState() != TCP_S_ESTABLISHED
-        && conn->getFsmState() != TCP_S_FIN_WAIT_1 && conn->getFsmState() != TCP_S_FIN_WAIT_2)
+    // RFC 9293 section 3.10.7.4, fifth step: CLOSE-WAIT, CLOSING and LAST-ACK process the
+    // ACK as ESTABLISHED does, so the SACK option is processed in the states in which
+    // processSegment1stThru8th() processes the ACK. A connection in CLOSE_WAIT, CLOSING or
+    // LAST_ACK can still have data and its FIN in flight (Linux tags SACK in each
+    // synchronized state).
+    int fsmState = conn->getFsmState();
+    if (fsmState != TCP_S_SYN_RCVD && fsmState != TCP_S_ESTABLISHED
+        && fsmState != TCP_S_FIN_WAIT_1 && fsmState != TCP_S_FIN_WAIT_2
+        && fsmState != TCP_S_CLOSE_WAIT && fsmState != TCP_S_CLOSING && fsmState != TCP_S_LAST_ACK)
     {
         EV_ERROR << "ERROR: Tcp Header Option SACK received, but in unexpected state\n";
         return false;
@@ -944,7 +951,7 @@ void Rfc6675Recovery::undoCwndReduction()
         state->ssthresh = state->priorSsthresh;
     state->undoMarker = 0;
     conn->emit(cwndSignal, state->snd_cwnd);
-    conn->emit(ssthreshSignal, state->ssthresh);
+    conn->emitSsthresh(state->ssthresh);
     EV_INFO << "Undoing spurious cwnd reduction (D-SACK): cwnd=" << state->snd_cwnd
             << ", ssthresh=" << state->ssthresh << "\n";
 }

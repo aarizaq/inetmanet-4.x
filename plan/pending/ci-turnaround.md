@@ -155,16 +155,97 @@ The design:
 - The step "Selecting the tests" of the statistical and chart jobs says, in place of "Selected 0
   of null", that the tests are known only after the build, and why.
 
-### 3.5 A container image for the jobs (removes about 2 of the 3.9 min of setup)
+### 3.5 The built omnetpp from the cache (removes about 75 to 90 s of setup in each job)
 
-An image `ghcr.io/inet-framework/inet-ci:<tag>` holds the apt packages of the jobs, a Python venv
-with the requirements of omnetpp and of opp_repl, and omnetpp built at the commit that the test
-map names, in the modes release, debug and coverage, with `opp_nedtool` and the scave bindings.
-The tag is a hash of the Containerfile and of the omnetpp commit. A workflow of INET builds and
-pushes the image when the tag is new. The jobs run in this image with `container:`, and they
-still install opp_repl at the commit of the map (D9), which takes seconds when its requirements
-are in the image. The same image runs locally with podman, so a local check uses the CI
-environment. First a prototype on one job measures the pull time against the time that it saves.
+Facts of the first prototype (2026-11-30, runs 46456855180, 46458921504 and 46463016758): an image with the
+apt packages of the jobs and a venv with the requirements of omnetpp and opp_repl saves only 10 to 15 s in a
+normal job. It removes apt (16 to 32 s, but sometimes 211 to 463 s, and sometimes a failure of a mirror) and
+most of the installation of opp_repl (15 s), but the pull takes 23 to 31 s (once 84 s), and the configuration
+of omnetpp and `opp_nedtool` (38 to 72 s) stay in each job. The runner of GitHub also has `gawk`, `ping` and
+`killall`, and 4 module tests call them (`IPv4_dont_fragment_drop_reason`, `AarfRateControlPerReceiver_1`,
+`ExternalProcess_2` and `ExternalProcess_3`); the packages `gawk`, `iputils-ping` and `psmisc` repair all
+four in an image.
+
+Facts of the second prototype (2026-12-02, runs 46863368234, 46875026692, 46879132344 and 46885989082 of
+`topic/ci-image-prototype`):
+
+- The image also holds `gawk`, `iputils-ping`, `psmisc` and `zstd`, and omnetpp at one commit, configured
+  as `configure-omnetpp.sh` does and built in the release, debug and coverage modes without its object
+  files, at the path of the runner jobs (`/home/runner/work/inet/inet/omnetpp`). A container job copies
+  INET to `/home/runner/work/inet/inet/inet`, so its compile commands are the same as on the runner. The
+  image has 2.31 GB, GitHub builds it in 533 s, and a container job pulls it in 23 to 38 s, because each
+  job gets a fresh VM.
+- A debug test job up to its first test, on the runner: apt 22 to 48 s, the configuration of omnetpp and
+  `opp_nedtool` 45 to 78 s, opp_repl 12 to 17 s, the build of omnetpp 5 to 11 s, and the build of INET
+  14 to 29 s with the ccache of master (2070 or 2071 hits of 2071), with the restore of the cache about
+  130 to 175 s. In the image: the pull, the restore of the cache (5 to 7 s), the copy of INET (0 to 2 s),
+  opp_repl (3 to 4 s), and the build of INET in 25 to 48 s with a ccache that a job in the image saved
+  (1751 to 1754 hits of 1773): about 56 to 94 s.
+- The runner gives a container job the path `/__w` for each path under `/home/runner/work`, also in the
+  input `path` of actions/cache, and actions/cache computes the version of a cache from that path: the
+  container did not find the cache of master ("Cache not found for version db059d55..." of `/__w/ccache`).
+  actions/cache refuses a path with `..`. The relative path `ccache` in the workspace gives the same version
+  and the same entries in both kinds of jobs.
+- A cache of a runner job gives no hit in the image, also when the container restores it (0 of 1773),
+  although both have the same `ccache` (4.12.3-1), `clang-21` (1:21.1.8-6ubuntu1) and `libc6-dev`
+  (2.43-2ubuntu2.7) and the same compile commands. The cause is not known; ccache also hashes the time of
+  the compiler binary and each included header.
+- Without a cache, a container job builds INET in debug mode in 909 to 1870 s on the 4 cores of a runner.
+
+Facts of the cache of a built omnetpp (option 2, 2026-12-02, run 46902878300 of the same branch): the jobs stay
+on the runner, and actions/cache holds the omnetpp tree, configured as `configure-omnetpp.sh` does and built
+in the release, debug and coverage modes without its object files, in the workspace folder `omnetpp` of the
+jobs; its key names the omnetpp commit and the version of the runner image (`ImageOS`, `ImageVersion`).
+
+- The tree has 402 MB; its build took 887 s on the 4 cores of a runner, and its restore takes 3 to 4 s.
+- A debug test job up to its first test: the restore of the ccache and of the tree (10 to 11 s), apt (21 to
+  24 s, once 591 s), the `setenv` of omnetpp (0 s), opp_repl (12 to 18 s), and the build of INET in 22 to 28 s
+  with the ccache of master (1773 of 1773 hits): about 70 to 81 s, against about 147 to 173 s on the runner
+  as now in the same run, and 56 to 94 s in the image.
+- The measurement stopped after the build of INET. Before the tests, opp_repl runs `make MODE=<mode>` in
+  omnetpp when `make -q` fails. In a tree without object files, that make compiled all objects of the mode
+  again (from the ccache) and linked the libraries again; a local test job in the CI image showed it. The
+  object files of the three modes add 38 MB with zstd: the tree has 1.2 GB, 148 MB with zstd, against
+  402 MB, 110 MB with zstd.
+- The modes share the tools in `bin`: in the tree of the measurement, the coverage mode was the last, and
+  its `opp_nedtool` stayed, because the later make of `nedxml` in release mode found it newer than the
+  release libraries.
+- opp_repl reads the commit of omnetpp with `git rev-parse HEAD` in the folder `omnetpp`. The header of
+  a test map records it, and the selection compares it with the map (rule H5). Each difference of the
+  environment selects all tests. The first version of step 7 removed the `.git` of the tree. With that
+  tree, each selection selected all tests, and each map of a group had no omnetpp commit, so the job
+  `Environment and test map` of each pull request with that map failed. The local test of step 13
+  found it on 2026-12-02, while #1564 was in the merge queue, and #1564 left the queue before its
+  landing. The local tests of step 7 did not find it: they made the folder with `git archive`, and
+  their test job had no map. The `.git` of a checkout with depth 1 has 61 MB, 62 MB with zstd.
+
+Design:
+
+- One tree holds omnetpp built in the coverage, debug and release modes, with the object files, so that
+  each make of omnetpp in a job (`build-omnetpp.sh`, the make of `opp_nedtool`, opp_repl) finds it up to
+  date. The release mode is the last, so that the tools in `bin` are the release tools: a debug or coverage
+  test job with a map uses `opp_nedtool` in release mode for its selection, and each job `Environment and
+  test map` needs the release tools. The tree keeps the `.git` of the checkout (depth 1), because opp_repl
+  reads the omnetpp commit from it, and the checkout of the job that saves the tree keeps no token in it
+  (`persist-credentials: false`).
+- Each job that configures and builds omnetpp restores the tree instead, when the cache has it for its
+  omnetpp commit and its runner image; else it configures and builds omnetpp as now. The ccache of master
+  stays valid, because the jobs stay on the runner. A composite action in the INET checkout restores the
+  tree or checks out omnetpp, and `configure-omnetpp.sh` only sources `setenv` for a tree (the marker file
+  `.omnetpp-tree`).
+- Two jobs keep the checkout of omnetpp. `check-baseline-attribution.yml` runs only for a pull request
+  that moves a baseline pin, and it builds INET again for each of its commits, so the restore saves little.
+  The job `main` of `Build: Linux` builds omnetpp from its source, so that the ccache of master keeps the
+  objects of omnetpp for a job that does not find a tree.
+- Only a run on `master` saves a cache (3.1). A new job of `Build: Linux` builds and saves the tree when the
+  cache does not have it for the head of `omnetpp-6.x` and the current runner image; else it ends after a
+  lookup. `Build: Linux` also runs each night, so that a new head of omnetpp or a new runner image gets its
+  tree without a change of INET; the commits of the maps (D9) are earlier heads.
+- The cache of the repository is full: the eviction of the entries that no job used for the longest time
+  keeps the trees of the current commits (206 MB each with zstd, with the `.git`).
+- Open: a cache of the downloads of pip for opp_repl (12 to 18 s on the runner, 3 to 4 s in the image), and
+  apt, which stays (7A retries it). If apt still fails, the image of the second prototype stays an option.
+  Step 14 (3.14) installs the packages from the cache, because the downloads of apt became slow.
 
 ### 3.6 The rest of the setup
 
@@ -284,14 +365,19 @@ pull request; the test showed that it is not necessary.
 
 - A selection on `master` instead of the full run, with the full run only at night: an
   accidental error would reach `master` and stay there until the night (the user, 2026-11-30).
-- Self-hosted runners: a pull request from a fork runs code that nobody reviewed, so it must not
-  run on our machines. They stay an option only for the nightly and weekly runs.
+- Self-hosted runners for the jobs of a pull request: a pull request from a fork runs code that
+  nobody reviewed, so it must not run on our machines. They stay an option for the nightly and
+  weekly runs, and the groups of the merge queue use them since step 19 (3.19).
 - One build job for each mode and an artifact for the test jobs: with a warm ccache, the build
   takes 8 to 25 s, so an artifact of several hundred MB saves nothing.
 - A clone of the statistics baseline without blobs, a fetch of only its commit, or a cache of the
   clone (3.6): the first two are slower than the full clone, and the cache is full.
 - The longest tests first in each job, and `-j $(nproc)` for the packetdrill runner (3.6): with
   the split ids of 4D, the tail of a job is 3 to 14 s, and the runner links in 0.2 s.
+- A container image for all jobs (3.5): it saves about the same time as the cache of a built omnetpp,
+  and it removes apt, but each job pulls the image (23 to 38 s), each job that saves a ccache must run in
+  the image (a cache of a runner job gives no hit there), and the change starts with caches that do not
+  exist.
 - Rule H6 only for the change of the pull request, not for the changes of `master` since the map
   (3.10): a change of a workflow can change what a test uses, so the map of an older commit does
   not show it. With the maps of the groups, these changes are few at the landing.
@@ -362,6 +448,662 @@ Design:
 - Then 6B can also stop the fingerprint push run, because its last task, the map, moves into the
   group.
 
+### 3.11 The end of the runs after a push (step 6B)
+
+Facts (2026-12-01):
+
+- After a push to `master`, nine test workflows run: the six opp kinds and the fingerprint tests on
+  `push`, and the statistical and chart tests after the landing job (`workflow_run`). `Check:
+  master green` follows them, and it holds a runner while it waits (97 min for f8c809358f). For
+  the three landings with a relevant path on 2026-12-01, these runs took 285 to 446 runner minutes
+  each: a second full run of a tree that its group had passed. The queue does not wait for them,
+  but they use the same 20 runners (3.10).
+- From the start of the queue (2026-11-30 16:58) to 2026-12-01 16:00, `master` got 9 landings
+  through the queue, 1 merge of a pull request outside the queue (6c640b178c) and no direct push.
+- The queue pushes the commit that its group tested, so the head of `master` carries the check
+  runs of its group: the 11 workflows of the group of #1502 are on 48c7d465d9, next to its push
+  runs.
+- The 9 test badges of the README are badges of GitHub workflows, which show the last completed
+  run of the workflow on `master`. Without the push runs, they would stay at the last push run.
+  With `?event=merge_group`, a badge shows the last run of any group, also of a group that failed
+  or that 6C cancelled, so it can be red while `master` has no defect. The collapsed table of the
+  README has shields.io `github/check-runs` badges of the head of `master`, filtered by the name of
+  a job: they show the runs of the group of the head ("checks passing" for `Module tests` on
+  48c7d465d9), and "no check runs" on a commit without a run of that name.
+- The ccache: only `Build: Linux` saves the debug and release ccache, on a push to `master` that
+  changes `src` (#1518). The weekly coverage run and split 0 of the fingerprint coverage run on
+  `master` (a push or the nightly run) save the coverage ccache. The coverage jobs of a group
+  restore it (2065 of 2071 hits in a module job of a group of #1502).
+- The statistical and chart runs after the landing job tested `master` against the baselines that
+  `Check: baseline masters` had put on `master` of the baseline repositories. A group tests against
+  the baseline that its landing will make, because opp_repl rebases the pins of the group locally
+  onto the baseline of the newest mark, and `Baseline merge` blocks an overlap, so the landing job
+  makes the same result files (TR-BASELINE-PIN). A failed landing job is red on its own, and INET
+  `master` then has no baseline for that commit until a maintainer repairs it, also before 6B.
+- `master_green.py is-trivial` waits for the job `Landing` of `check-master-green.yml`. After step
+  11, the opp and fingerprint workflows call it on a push, and the two map workflows after the
+  landing job.
+- `Master green` and `master_green.py` appear in 111 places in 20 files outside `plan/`: 13
+  workflows, `check-push.yml` among them, the enforcement README, `master_green.py`, its test,
+  `test_required_contexts.py`, `run-the-gates.md`, `pull-request.md` and `testing.md`.
+
+Design:
+
+- The test workflows stop after a push: the six opp kinds and the fingerprint tests lose `push`,
+  and the statistical and chart tests lose `workflow_run`. Their code for a push goes away: the
+  files of a push, `is-trivial`, and the update of the fingerprint map with check V5. The groups
+  of the merge queue are the full runs, and the nightly and weekly runs stay.
+- `Build: Linux` also builds in coverage mode on a push to `master` that changes `src`, and it
+  saves the coverage ccache, so the coverage jobs of the groups keep their hits. The save of split
+  0 of the fingerprint push run goes away with that run.
+- `Check: master green`, `master_green.py` and its test retire, and `check-push.yml` posts no
+  `Master green`. PR-LAND-WAIT and TR-CI-FULL-RUN get the new text: the queue lands only a group
+  that passed, so `master` is green at each landing, and a trivial landing does not wait.
+- The two map workflows keep their run after the landing job only for a landing outside the
+  queue, and they decide only by the paths of the push, without `is-trivial`.
+- `Check: baseline masters` stays on each push. Without the runs after it, a difference between
+  the baseline that a group tested and the baseline that the landing job made shows in the next
+  group that runs the statistical or chart tests.
+- The 9 test badges become shields.io `github/check-runs` badges of the aggregate check of each
+  kind on `master`: they show the runs of the group that landed the head. After a merge outside
+  the queue, they show "no check runs" until the next landing (1 of 10 updates since the start of
+  the queue).
+- Not chosen: the badge of a workflow with `?event=merge_group` (a failed or cancelled group of a
+  pull request makes it red), and push runs that only copy the result of the group (they keep a
+  runner and the logic of `Master green`).
+
+### 3.12 Fewer jobs for each update of a pull request (step 12)
+
+Facts (2026-12-02, the head commits of #1546 to #1551):
+
+- One update of a pull request starts 16 to 18 workflow runs with 48 to 55 jobs on a runner, and
+  at most 3 to 10 of them run at the same time (46 to 200 runner minutes). 38 to 40 of these jobs
+  take less than 1 min, but each of them waits for a runner in the same line as the long jobs,
+  and each has the setup of a runner.
+- Each of the 9 test kinds (the six opp kinds, and the fingerprint, statistical and chart tests)
+  starts at least 4 jobs, also when no test runs: `Paths that can change a result`, `Environment
+  and test map` (the validation tests have none), at least one test split, and the aggregate
+  check. In #1546, the 9 path jobs took a median of 4 s, the 8 environment jobs 3 s, the 9
+  aggregate jobs 3 s, and the 10 test splits 5 s; the other 12 jobs (the checks of the pull
+  request, the Linux build and the review) took a median of 27 s.
+- Since 4A, only the aggregate checks are required, so the names of the test splits do not matter
+  (TR-REQ-REPORTS). A job that a job-level `if:` skips loses its matrix name (F4 of
+  `plan/done/required-checks.md`), which matters only for a required name. Each aggregate job
+  fails when a job that it needs has a result other than `success`, and a skipped job has the
+  result `skipped`; that is why the test jobs have no job-level `if:` now.
+
+Design:
+
+- The test job of each kind gets a job-level `if:`: it runs only when the job `Environment and
+  test map` (for the validation tests, the path job) says that the job builds and tests. The
+  aggregate job passes when the test job passed, or when it was skipped and that output says that
+  no test runs; each other result of each job still fails it.
+- The job `Paths that can change a result` of each kind with an environment job becomes the first
+  step of that environment job: the job reads the files of the change, and its other steps run only
+  for a relevant change. The validation workflow keeps its path job, because it has no environment
+  job.
+- Expected: up to 17 jobs less for each update of a pull request (8 path jobs, and up to 9 test
+  splits without a test), and as many for each group that does not change a kind.
+
+### 3.13 The splits of the statistical and chart tests of a pull request (step 13)
+
+Facts (2026-12-02, the pull request checks of #1564, step 7):
+
+- The checks took 47 min, and each job waited 1.2 min or less for a runner. The longest jobs were
+  the statistical job (45.9 min) and the chart job (35.2 min), which are single jobs in a pull
+  request, and the slowest fingerprint split (42.5 min).
+- #1564 changes files that the CI jobs run, so the selection selects all tests (H6): 236 of 236
+  chart tests. In the chart job, the step "Select the tests" took 2.6 min (apt 31 s, the
+  configuration of omnetpp 20 s, opp_nedtool 54 s, opp_repl and the packages of the charts 26 s,
+  the clone of the media repository 20 s, the selection 5 s), the build of INET 12 s with ccache,
+  and the tests 31.5 min.
+- A group runs these two kinds in 3 splits by time (4C). The fingerprint, module and protocol
+  workflows select once in the job `Environment and test map` and start only the used splits (4B,
+  8C). `opp_select_tests --split-count N` gives `splits.used` for each kind with run times in its
+  map, also for the statistical and chart kinds, and the run commands take `--split-used` (step 3).
+- The statistical and chart workflows kept the selection in the test job (4C), because it needs
+  the checkout of their baseline.
+
+Design:
+
+- The job `Environment and test map` of the statistical and chart workflows selects once, as the
+  module workflow does: the omnetpp action, the configuration, opp_repl (for the chart tests also
+  the packages that draw the charts), the checkout of the baseline, and `opp_select_tests
+  --split-count 3`. It gives the matrix of the used splits, `build`, and `split_used`.
+- The test job runs only the used splits, each with `--split-count 3 --split-index i`, and with
+  `--split-used U` of the selection. Without a selected test, no test job runs. When the selection
+  does not know the tests at the merge commit (an `.ini`, `.anf` or `.opp` file changed after the
+  map), all 3 splits build and each run selects; a split from the used number on runs no test. A
+  group, a run by hand, the label `full-tests` and a missing map run all 3 splits, as now.
+- The aggregate job and the job of the commit status read `build` instead of `relevant`.
+- Expected: a pull request that selects all tests ends its statistical and chart jobs in about 15
+  to 20 min instead of 35 to 46 min. A pull request without a selected test of the kind starts no
+  test job of the kind (now one job of about 3 min). A small selection gets about 1 to 1.5 min
+  longer: the test job runs apt, opp_repl and the clone of the baseline again on a new runner.
+
+### 3.14 The packages from the cache (step 14)
+
+Facts (2026-12-02 and 2026-12-03, from the logs of the jobs and a local test):
+
+- Each job that builds INET or selects tests installs one list of 25 packages with apt (33 calls in 15
+  workflows), and each coverage job installs 2 more (the profile runtime and the LLVM tools). On the
+  runner, apt downloads 122 MB for the list. `apt update` downloads 4 to 5 MB in 0 to 1 s.
+- The mirror `azure.archive.ubuntu.com` decides the time of the download: 4 s (27.7 MB/s) in a normal
+  job, but 14.0 min (145 kB/s), 20.6 min (98.5 kB/s) and 34.3 min (59.3 kB/s) in three jobs of
+  2026-12-02. apt did not try again in these jobs: the mirror sent the files slowly, so the retries of
+  7A do not help.
+- The share of apt in the time of the test jobs grew each day: 4 % on 2026-11-30 (47 jobs, at most
+  5.2 min), 8 % on 2026-12-01 (50 jobs, at most 8.6 min), 19 % on the morning of 2026-12-02 (50 jobs, at
+  most 21.5 min) and 23 % on its evening (70 jobs, at most 34.7 min). That evening, 12 of the 70 jobs
+  needed more than 3 min for apt.
+- A group has about 30 jobs, so one slow download often decides the time of the group, and also of the
+  checks of a pull request. The group of #1563 needed 37 min: its slowest job, `protocol-tests
+  (coverage, 0)`, needed 36.2 min, and 20.6 min of it was the download. #1563 changed only plans and
+  the descriptions of protocol tests, and its checks needed 22 min: 14.0 min of it was the download in
+  the job `Environment and test map` of the protocol tests. The chart job of #1564 needed 66.6 min, and
+  34.3 min of it was the download.
+- After the download, the installation takes 17 s (the job of #1563).
+- apt installs from a saved snapshot without the network. A local test in `ubuntu:26.04` saved the lists
+  and the downloaded files (`-o Dir::State::Lists=… -o Dir::Cache::Archives=…`, `apt-get update`,
+  `apt-get install --download-only`). A second container without a network installed the 25 packages
+  from the snapshot: 377 files, exit 0, 11 s. The snapshot of the plain image has 358 MB, and its lists
+  have 29.6 MB with zstd. The runner already has many of the packages, so its snapshot holds about 122
+  MB of files and the lists. The script of the design passed the same test in fresh containers: its
+  snapshot with the coverage packages (384 files, 385 MB, 30 s), the installation from it without a
+  network (13 s, no download), and the fallback to the mirror after a failed installation from a
+  broken snapshot.
+- The cache of the repository holds 12.4 GB in 19 entries (2026-12-03), above the limit of 10 GB.
+  GitHub removes the entries that no job used for the longest time. The largest entries are the
+  ccaches of `master` (782 to 965 MB each, one key for each run).
+
+Design:
+
+- The new composite action `.github/actions/packages` installs the packages of a job with the new
+  script `_scripts/github/install-packages.sh`, which holds the package list. The input `coverage` of
+  the action adds the 2 packages of the coverage jobs. All jobs install the same list: the job `main`
+  of `Build: Linux` and 11 other jobs did not install `jq` or `python3-venv`, which are small.
+- The key of the snapshot names the runner image (`ImageOS`, `ImageVersion`) and the hash of the
+  package list. When the cache has the snapshot, the action restores it and installs with the lists
+  and the files of the snapshot, without `apt-get update` and without a download. When the cache does
+  not have it, or the installation from the snapshot fails, the action installs from the mirror as now
+  (`apt-get update`, `apt-get install`, the retries of 7A).
+- Only `master` saves (3.1). The new job `packages` of `Build: Linux` runs the action with `save:
+  true`: it only looks for the snapshot, and when the cache does not have it, it installs the packages
+  and the coverage packages with the folder of the snapshot, and saves the folder. The job `omnetpp`
+  (step 7) waits for it, and it also runs when the job `packages` fails. The run each night gives a
+  new runner image its snapshot.
+- The steps of the jobs lose their apt lines, and the action runs as a step before them, with the
+  condition of the step. In the environment jobs, the step has the condition of the omnetpp action.
+  The installation of `lcov` in `coverage-tests.yml` (one job each week) stays.
+- Expected: apt needs about 0.5 min in each job (the restore of about 150 MB and the installation of 17
+  s), also when the mirror is slow. The slowest job of the group of #1563 then needs about 16 min
+  instead of 36 min, and the checks of #1563 about 9 min instead of 22 min.
+- A shorter list for the environment jobs can save only a part of the 17 s, so it is not in this step.
+  If the restore from the cache becomes slow, the container image of 3.5 stays an option.
+
+Facts after the landing (2026-12-03, step 14A):
+
+- GitHub ran the jobs on two runner images during a rollout. The run of `Build: Linux` by hand after
+  the landing of step 14 ran on 20261129.15.1 and saved only its snapshot. In the group of #1572, 14 of
+  33 jobs ran on 20261122.9.1, which had no snapshot, and installed from the mirror; two of them needed
+  40.0 and 29.4 min, and the job of 40.0 min was the last job of the group (58.4 min). The 19 jobs on
+  20261129.15.1 installed from the snapshot in at most 1.0 min.
+- The run of `Build: Linux` by hand after the landing of #1572 ran on 20261122.9.1 and saved its
+  snapshot. Only a run on `master` that gets an image saves its snapshot, and a run cannot choose its
+  image, so after the next rollout the jobs on the new image again install from the mirror.
+- `actions/cache/restore@v5` takes `restore-keys` and restores the newest cache whose key starts with
+  such a prefix. Its output `cache-hit` is true only for the exact key, and `cache-matched-key` names
+  the restored key, also for a prefix.
+- A local test with the script and `HIT=true`: the snapshot of the CI image (5 files) installed in a
+  plain `ubuntu:26.04` with the lists of the snapshot, and apt downloaded the 379 files that the
+  snapshot did not have (263 s); the snapshot of the plain image installed in the CI image without a
+  download (4 s). Two versions of a runner image differ in far fewer packages.
+- The key of the omnetpp tree (step 16) holds the hash of the whole `install-packages.sh`, so a change
+  of the way of the installation gives a new tree, though the packages stay the same.
+
+Design (step 14A):
+
+- The key of the snapshot becomes `apt-<ImageOS>-<hash of the list>-<ImageVersion>`, and the restore
+  takes the prefix `apt-<ImageOS>-<hash of the list>-` as `restore-keys`. A job on an image without
+  its own snapshot restores the newest snapshot of another image of the same release and package list,
+  and apt downloads only the files that the snapshot does not have; when that fails, the job installs
+  from the mirror as before. The installation takes a snapshot when `cache-matched-key` is not empty.
+  The job `packages` of `Build: Linux` still saves a snapshot for each image whose exact key is
+  missing.
+- The key of the omnetpp tree holds the hash of the package list (`install-packages.sh list`), not of
+  the whole script.
+- After the landing, the old snapshots do not match the new key, and the tree has a new key. One run of
+  `Build: Linux` by hand saves a snapshot, which the jobs on all images of the release take, and the
+  tree of its image.
+
+### 3.15 No second run of the same tree in the group (step 15)
+
+Facts (2026-12-03, from the jobs of #1569 and the ruleset of `master`):
+
+- The ruleset of `master` requires the same 9 aggregate test checks on a pull request and on a group
+  (TR-CI-FULL-RUN). The queue rebases the pull request onto `master` (`merge_method` REBASE). When the
+  base of the pull request is the head of `master` and the group holds only this pull request, the
+  group commit has the same tree as the head of the pull request.
+- #1569 changed `_scripts/github/install-packages.sh`, so rule H6 selected all tests of each kind
+  (`Selected 4726 of 4726 fingerprint tests`). Its checks ran from 12:31 to 13:07 (36 min, 284 runner
+  minutes; the longest job, `chart-tests (release, 1)`, needed 32.8 min). Its group, on the same base
+  98e4aba6a6, ran all tests again from 13:09 to the landing at 14:02 (53 min, more than 320 runner
+  minutes). The second run of the same tree took 53 of the 91 min from the push to the landing.
+- A pull request with a map tests with the omnetpp and opp_repl commits of its map (D9), and a group
+  with the heads of the branches. The checks of #1569 used opp_repl 642ede321, and its group 1add703.
+  Then the two runs do not test the same environment.
+- The full run of a group also writes the map of the group commit from the records of its coverage
+  jobs (8B, 3.10). The debug jobs of a pull request run in debug mode, without records. The content of
+  a map depends on the tree and the environment of the run, not on the id of the commit.
+
+Design:
+
+- When the checks of a pull request select all tests of a kind, its debug jobs run in coverage mode
+  with records, as the jobs of a group do. Coverage mode has all flags of debug mode.
+- The environment job of a group compares the tree of the group commit with the tree of the head of
+  the pull request (the ref of the group names the pull request), the omnetpp and opp_repl commits of
+  the group with those of the last run of the kind on that head, and the selection of that run. When
+  the trees and the commits are the same, that run selected all tests and it passed, the group does
+  not test the kind: its aggregate check passes at once, and its job `Test map` writes the map of the
+  group commit from the records of the run of the pull request.
+- Else the group runs the kind in full, as now. A group with more than one pull request, or a pull
+  request on an older base, has a different tree.
+- The statistical and chart map workflows stay as they are: the queue does not wait for them.
+- TR-CI-FULL-RUN gets the text: a passed run of all tests of a kind on the same tree and with the same
+  environment in the checks of the pull request counts as the full run of the group.
+- Expected: the kinds whose checks ran all tests pass in the group at once, so such a pull request
+  lands a few minutes after it enters the queue instead of 35 to 53 min.
+- With step 16, a pull request that changes only CI files runs a probe, so step 15 does not apply to
+  it without the label `full-tests`. The author then chooses: the probe (about 7 min) and the full run
+  in the group, or with the label all tests in the checks (about 36 min) and no second run. Step 15
+  then helps mainly the pull requests whose own changes select all tests of a kind. Before the work,
+  count them in the checks of the last two weeks.
+
+### 3.16 A probe for a change of the CI files (step 16)
+
+Facts (2026-12-03):
+
+- Rule H6 of opp_repl (`opp_repl/test/test_map/select.py`): a change of a file that matches the
+  project field `ci_files` of `inet.opp` (`^_scripts/github/`) selects all tests of each kind. A change
+  of a workflow that a kind names in `test_parameters[kind]["test_selection"]["ci_files"]` selects all
+  tests of that kind. The other files in `.github/` have the input class `data`, and no run reads them,
+  so a change of `.github/actions/omnetpp` or `.github/actions/packages`, which all test jobs run,
+  selects no test.
+- 26 of the 48 pull requests that landed from 2026-11-26 to 2026-12-03 changed only CI, plan and
+  documentation files. 8 of them changed a script in `_scripts/github/` or an action.
+- Not each script runs in a test job: `cancel-old-group-runs.py` runs only in
+  `check-merge-queue-runs.yml`, `cross-build.sh` only in the macOS and Windows builds,
+  `build-omnetpp-tree.sh` only in `Build: Linux`, and `get-push-files.sh` only in the two map
+  workflows. #1549 changed `cancel-old-group-runs.py`, `check-merge-queue-runs.yml` and
+  `fingerprint-tests.yml`: rule H6 selected all tests of each kind for the script, but only the
+  fingerprint workflow runs tests.
+- A test job needs about 3 min before its first test: the setup, the packages, the omnetpp tree,
+  opp_repl, the build of INET with the ccache, and the selection (the jobs of #1569). The rest of the
+  job is the tests: up to 30 min in a chart split and 14 min in a debug fingerprint split.
+- A change of a CI file can change what a job does, so the checks of the pull request must run each
+  job that uses the file. Few CI changes change a result, and the full run of the group decides the
+  results in all cases (TR-CI-FULL-RUN).
+- Rule H6 also selects all tests for a pull request whose map is older than a CI change on `master`
+  (3.10): on 2026-12-01, 8 pull requests selected all 4726 fingerprint tests in this way (805 runner
+  minutes in one hour). During a run of a group, #1570 and #1571 held 17 to 18 of the 20 runners
+  (3.15).
+- The key of the omnetpp tree of step 7 has only the commit of omnetpp and the runner image
+  (`omnetpp-tree-key.sh`). A change of `build-omnetpp-tree.sh`, `configure-omnetpp.sh` or the package
+  list does not give a new tree: the jobs of the pull request and of the group restore the tree of
+  `master`, so they do not test the change, and the old tree stays until a new head of omnetpp or a new
+  runner image.
+- Found during the work: none of the 11 path lists (the 8 test workflows, the 2 map workflows and the
+  validation workflow) holds `.github/actions/`. So a pull request or a group that changes only an
+  action starts no test and no map: the checks skip each kind, and the group passes each kind at once.
+- Found during the work: a change of the field `ci_files` of `inet.opp` selects all tests (rule R11),
+  and a change of `test_selection` of a kind all tests of that kind (rule E5), but these fields change
+  no result.
+- The comments of the two map workflows name `fingerprint-tests.yml`, and opp_repl already has a
+  `--sample` (the random sample of check V5). So the design calls its selection the probe, and a
+  comment line names no file.
+
+Design:
+
+- Rule H6 by use (opp_repl): the CI files of a kind are its workflow files and the files that their
+  text names, and again the files that the text of each named file names: the actions
+  (`.github/actions/<name>`) and the scripts. A changed CI file selects the kinds that use it. A CI
+  file that no workflow of a test kind uses selects no test. A line that starts with `#` names no file.
+  The project field `ci_files` of `inet.opp` names the folders of the CI files: `_scripts/github/` and
+  `.github/actions/`.
+- The probe (opp_repl, `ci_probe` of each kind in `inet.opp`): a changed CI file that the jobs of a
+  kind use selects a probe of the kind instead of all its tests. If the change selects no test of the
+  kind at C, and C has no test that the map does not know, the probe is the test with the shortest
+  time in the map, first among the tests whose runs ended with the exit code 0 (opp_repl 4e56cb9); else the selected tests already run the jobs. One test is enough: each test job of
+  a kind runs the same steps (the setup, the build, the run, the comparison and the report), and a job
+  with one test uses one split. A kind of all or nothing gets all its tests. The summary of each
+  environment job prints the reason of the probe. The label `full-tests` still runs all tests, and a
+  group runs all tests, as now.
+- The fields that only the selection reads select no test (opp_repl): `ci_files`,
+  `test_map_repository`, and `test_selection` of a kind.
+- The 11 path lists get `.github/actions/`.
+- The key of the omnetpp tree also gets the hash of the files that build the tree:
+  `build-omnetpp-tree.sh`, `configure-omnetpp.sh` and `install-packages.sh` (with the package list). A
+  pull request that changes one of them misses the tree, and the omnetpp action builds omnetpp with the
+  scripts of the pull request. This repairs step 7. After the landing, each job builds omnetpp (about
+  1.5 min more) until a run of `Build: Linux` on `master` saves the tree of the new key.
+- TR-CI-SELECTION and `doc/test_map.md` of opp_repl get the text of the probe.
+- A pull request uses the opp_repl of its map (D9), so the probe applies to a pull request after the
+  first group with the new opp_repl. Before the landing of the INET part, `.github/actions/` is not a
+  CI file of `inet.opp`, so a change of `omnetpp-tree-key.sh` or `install-packages.sh`, which only the
+  actions name, selects no test in a pull request with such a map; its group still runs all tests.
+- Expected: the checks of a pull request that changes only CI files need about 7 min instead of 36 min,
+  and about 100 runner minutes instead of 284 (#1569). A change of a script that no test job runs
+  starts no test job. A pull request with a map that is older than a CI change on `master` runs the
+  probe for that change, not all tests.
+- Risk: a CI change that changes a result passes the checks of the pull request and fails in the
+  group. The queue then removes the pull request, as for a wrong selection. The author of such a change
+  (for example of the compiler flags or of the packages) adds the label `full-tests`.
+
+### 3.17 Shorter jobs in the full run of a group (step 17)
+
+Facts (2026-12-03, from the jobs of the 22 groups that landed from 2026-12-01 to 2026-12-03, in
+`/var/tmp/claude-coverage-build/p5/anatomy/`):
+
+- From its first job to its last required check, a group took 33 to 84 min, mostly 35 to 55 min, and
+  the landing came 0.4 min after that check. The last check was `Fingerprint tests` in 15 groups,
+  `Chart tests` in 5, `Protocol tests` in 1 (the slow apt of #1563), and the enforcement tests in the
+  group of #1544, which changed no path of a test.
+- The job that ended last ran 22 to 40 min: a split of the fingerprint tests in debug or coverage
+  mode, or a split of the chart tests. In 8 of the 22 groups, that job or the environment job before it
+  first waited 18 to 43 min for a runner, because the checks of other pull requests held the runners (in the group of #1569, the checks of
+  #1570 and #1571 held 17 to 18 of the 20 runners). Waiting jobs get a runner only in part in the order
+  of their creation (70 % of 2398 pairs of waiting jobs from 13:00 to 14:05 UTC), so a workflow cannot
+  give the jobs of a group a priority.
+- In the five full groups of #1559, #1561, #1562, #1564 and #1569: the 4 coverage splits of the
+  fingerprint tests took 95 to 109 runner minutes (the longest 29 to 40 min), the 3 chart splits 63 to
+  97 (24 to 39 min), the 4 coverage splits of the protocol tests 41 to 74 (14 to 30 min; the high
+  values with the slow apt of 2026-12-02), the 3 statistical splits 25 to 51, and the 4 release splits
+  of the fingerprint tests only 19 to 32 (6 to 10 min). The test jobs of a group used 300 to 400 runner
+  minutes, so 20 runners need at least 15 to 20 min for them.
+- In a coverage split of the fingerprint tests, the tests take the time: in the group of #1569, 14.5
+  to 26.3 min of 464 tests each; the build of INET took 30 s with the ccache, and the upload of the
+  records some seconds. The map gives the 4 splits the same weight, but their tests took 2529 to 3546 s
+  in total, with 2.2 to 2.9 tests at a time on the 4 vCPUs.
+- The split plan of opp_repl with the maps of a296804807: 8 fingerprint splits of 41 min of run time
+  each (4 of 82); 6 chart splits of 273 min each (3 of 547); the longest chart test has 110 min, so it
+  fits in a split of 6.
+- The queue builds one group at a time (`max_entries_to_build` 1): half of the pull requests waited 12
+  to 81 min for the group before them (#1561 52 min, #1549 81 min). Two groups at a time would share
+  the 20 runners.
+- GitHub allows 20 concurrent jobs on the free plan, 40 on Pro, 60 on Team and 500 on Enterprise
+  (docs.github.com, Actions limits). On 2026-12-03 the user said that a dedicated server for GitHub
+  runners is in progress.
+
+Design:
+
+- The full run of a group and of a scheduled run gives the fingerprint tests in coverage mode 8 splits
+  and in release mode 2, and the full run of a group gives the chart tests 6 splits. The environment
+  job of the fingerprint tests writes the matrix of the test jobs (the mode, the split and the number
+  of splits of each job), the test job has the name `fingerprint-tests (mode, split)` as before, and
+  the map job takes the records of the coverage splits of the matrix. The environment job of the chart
+  tests writes the number of splits. A pull request and a run by hand keep their splits (4 and 3).
+- Expected: the longest coverage split of the fingerprint tests needs about 10 to 16 min instead of
+  15 to 30 min (7 to 13 min of tests and about 3 min of setup), and the longest chart split about 12 to
+  20 min instead of 20 to 38 min. A group has 5 more test jobs and about 15 more runner minutes. With
+  free runners, a group needs about 20 to 30 min instead of 35 to 55 min; while the checks of other
+  pull requests hold the runners, a part of the gain becomes wait, until the server for the runners.
+- Not in this step: the protocol, statistical and module tests keep their splits (their longest jobs
+  took 8 to 14 min with a normal apt). Two groups at a time (`max_entries_to_build` 2) waits for the
+  server for the runners.
+
+### 3.18 The chart map in 3 splits (step 18)
+
+Facts (2026-12-03, from the last 40 runs of `chart-test-map.yml` and the map of 98e4aba6a6, in
+`/var/tmp/claude-coverage-build/p5/step18/`):
+
+- The `Records` job of the chart map is one job. It took 93 to 173 min in the updates of the groups,
+  and 95 and 168 min in the last two scheduled full runs. A pull request selects with the newest map
+  that exists, so its chart selection often also covers the changes of some commits before its base.
+- In the run of the group of 15:33 UTC (all 4752 simulations), the setup took 2.5 min, the tests 2 h
+  38 min and the build tables 1.7 min. The tests need about 0.55 min of wall time for each minute of
+  run time in the map.
+- opp_repl 9cd0918 and c1a3eac split the chart tests by folder, and a split runs only the simulations
+  that its chart tests read, also the simulations of the folders of the inputs of their `.anf` files.
+  The map has 236 chart tests in 45 folders and 286 min of run time. The largest folder
+  (`fragmentation`, 210 runs of at most 1.5 min) has 110 min.
+- By time, 3 splits get 110, 88 and 88 min, 2 splits 143 and 143 min, and 4 splits 110 and 3 × 59
+  min. Round-robin by the names of the folders (a split without the run times of a map) gives 3
+  splits of 123, 154 and 8 min.
+- The writer of the map merges the records of more than one folder, and the id of a run is the SHA-1
+  of its key. So a run in two splits (the eager run of the SAT showcase) gives one record.
+- An update uses the opp_repl of its map (D9). The maps of 2026-12-03 have opp_repl 642ede321 or
+  older, which runs all simulations in each split.
+
+Design:
+
+- The `Records` job of the chart map runs in 3 splits, as the statistical map runs in 2. The
+  environment job compares the opp_repl commit of the run with c1a3eac through the compare API of
+  GitHub: c1a3eac or a newer commit gets 3 splits. An older commit gets one job, and so does a failure
+  of the API.
+- A full run takes the run times of a map for its split (`--test-map` without `--changes`): the newest
+  map in a run by hand, or the last full map in a scheduled run. Without a map, the split is
+  round-robin.
+- Split 0 makes the build tables. The heaviest folder goes into split 0, so split 0 has a test
+  whenever the selection has one. The job `Test map` takes the records of all splits, and a full run
+  needs all of them.
+- Expected: the longest split needs about 60 min of tests and 4 min of setup and build tables. So the
+  map of a group is ready about 65 min after its start, and not 95 to 175 min after it. A full run
+  needs about 8 more runner minutes, and in a small update, splits 1 and 2 do only their setup.
+- The first update in 3 splits comes after the first full map with opp_repl c1a3eac or newer. The
+  scheduled run at 03:07 UTC writes that map, because opp_repl changed.
+- Not in this step: more splits, because the 110 min of `fragmentation` set the limit. A split of the
+  `fragmentation` charts needs their runs in more than one split.
+
+### 3.19 The groups on the self-hosted runners of fw (step 19)
+
+Facts (2026-12-03):
+
+- The jobs of the pull requests and of the groups wait for the same 20 runners of the
+  organization (section 2). On 2026-12-01, from 12:00 to 15:30 UTC, 8 pull requests that selected
+  all fingerprint and statistical tests kept the required checks of a pull request at 114 to 149
+  min. On the same day, 9 pull requests landed 5 to 111 min after they entered the queue (median
+  44 min, section 4). These numbers do not separate the wait of a group for a runner from its run.
+- fw has self-hosted Linux runners for the project, given by the user: the label `fw` for each of
+  them, and `fw-large` for the runners that build INET and run tests. Its runners share one ccache,
+  mounted at `/home/runner/work/ccache`, the path that the jobs use for their ccache.
+- The repository variable `MERGE_QUEUE_RUNNER` is `github` since 2026-12-03.
+
+Design:
+
+- In a run for `merge_group`, each job of the 14 workflows that a group starts takes
+  `[self-hosted, linux, fw-large]` when it builds INET or runs tests, and `[self-hosted, linux,
+  fw]` otherwise. Each other event keeps `ubuntu-latest`: a pull request, a push, a schedule, a
+  run by hand and `pull_request_target`. So no job of a pull request runs on fw (3.9). A group
+  holds only pull requests that a person with the role write or more put into the queue after
+  their required checks passed on GitHub runners (PR-LAND-WAYS), and the workflows of a pull
+  request of a first-time contributor start only after a collaborator approves them.
+- `MERGE_QUEUE_RUNNER=github` sends the groups back to `ubuntu-latest`, for example while fw is
+  down. Without a runner with the labels, a job of a group waits for one until the timeout of the
+  checks of the queue (3.8), and then the group fails and its pull request leaves the queue.
+- On fw, the jobs neither restore the ccache from the cache of GitHub nor clear it, because the
+  runners of fw share it. No group saves a ccache: only a run on `master` saves one.
+- Not verified before the landing: a group on fw, also the package snapshots of 3.14 on the runner
+  image of fw. The variable stays `github` at the landing; an admin removes it when the runners of
+  fw with these labels are ready, and the first group on fw is the check.
+
+### 3.20 The map runs of a group after its required checks (step 20)
+
+Facts (2026-12-04, from the groups of #1577 and #1579, both on the runners of GitHub, in
+`/var/tmp/claude-mq-test/`):
+
+- A group starts about 40 jobs at the same time on the 20 runners of the organization. The statistical
+  and chart map workflows (3.10) start with the group: an environment job, then 3 `Records` jobs each.
+  These jobs are not required checks, so the queue does not wait for them, but they hold runners that
+  the required jobs need.
+- In the group of #1579 (all kinds in full), the 6 `Records` jobs, made at 13:46:48, got runners
+  before 4 fingerprint splits that were made at 13:46:43. The fingerprint jobs waited 63 min in total
+  for a runner. The last required job, the coverage split 5 of the fingerprint tests, waited 9.1 min
+  and ran 11.5 min. The longest job of each other kind took 12.7 to 13.3 min. So without the waits,
+  the group needs about 14 min, and not 21.5 min.
+- In the group of #1577 (a change of TCP), the fingerprint jobs waited 52 min in total, and 8.3 min
+  at most. The chart map held 3 runners for 35 to 39 min.
+- The map of a group that failed has no use: `get-test-map.sh` takes the map of a group only when its
+  commit is an ancestor of the base.
+- On fw (step 19), the map jobs take the label `fw-large`, as the required jobs do. The number of
+  these runners is not known here, because the API of the runners needs an admin of the organization.
+
+Design:
+
+- In a run for `merge_group`, the environment job of `statistical-test-map.yml` and of
+  `chart-test-map.yml` waits in a last step until each required check of the group commit has
+  completed. The step reads the required contexts of `master` and the check runs of the commit once a
+  minute. When each required check passed, the `Records` jobs start. When one failed, the run records
+  nothing, because the group does not land.
+- The wait holds one small runner for each of the two workflows (the label `fw` on fw), and not 6
+  large ones. The other events do not wait: the run after the landing job, the scheduled run and a run
+  by hand.
+- The wait stops at the timeout of the checks of the queue (3.8), and the run then records nothing.
+- Expected: the required jobs of a group get the 6 runners, so they wait less. Without any wait, a
+  full group needs about 14 min. The statistical and chart maps start about 14 min later than now. With step 21, the chart map of a small group is ready about 30 min after the
+  start of the group, and not 40 to 60 min after it.
+- Not chosen: the event `workflow_run` after the required workflows of the group. That run gets the
+  context of `master`, so the choice of the runner, the key of the concurrency (3.10) and the checkout
+  of the group commit all change.
+- Not in this step: the jobs `Test map` of the fingerprint tests and of the opp kinds. They already run
+  after the tests of their own workflow.
+
+### 3.21 The random sample of a map update by time (step 21)
+
+Facts (2026-12-04, script `/var/tmp/claude-mq-test/analysis/r4_v5.py`):
+
+- An update of the statistical or chart map also runs a random sample of the tests that the selection
+  does not give (check V5 of opp_repl, `--sample 0.05` in both map workflows). `_add_sample` of
+  opp_repl (`test/test_map/select.py`) counts runs: it takes random tests until their runs reach 5 % of
+  the runs that no selected test has. A test with more runs than the rest of that part can go into the
+  sample as the first test.
+- A chart test runs all simulations that its chart reads. In the chart map of 20bfe3ae26, the 236 chart
+  tests have 4751 runs and 358 min of run time; one run takes 1 to 190 s, and the 4 charts of
+  `ErrorRate.anf` read 2168 runs (47 min).
+- In the group of #1579, the sample took the 6 charts of `fragmentation` (210 runs, 8368 s of run
+  time). Split 0 of the chart map ran 35 min, split 1 ran 5 min and split 2 ran nothing. The chart map
+  was ready at 14:36, 50 min after the start of the group and 28 min after the landing.
+- With the chart map of 20bfe3ae26 and no selected test, 300 random seeds give a sample of 99.9 min of
+  run time (median), 152.6 min (90th percentile) and 161.5 min at most. A sample of 5 % of the time
+  takes 17.9 min. The statistical map (944 runs, 292 min) gives 13.3, 23.2 and 36.1 min by runs, and
+  14.6 min by time.
+- Step 6a of `test-run-outliers.md` (#1589, opp_repl 18b989c) gives each study of `fragmentation` its
+  own `.anf` file, so a chart of `fragmentation` reads 4 to 84 runs. The maps above come from opp_repl
+  cd8a1c0, before that change. The charts of `ErrorRate.anf` and `Pathloss.anf` do not change.
+
+Design:
+
+- opp_repl: `_add_sample` counts the time of the runs (`elapsed` in the map), not their number. It
+  takes random tests until the time of their runs reaches the part *sample* of the time of the runs that
+  no selected test has. It takes no test whose runs need more than the rest of the part, also not as
+  the first test. So a heavy chart never goes into the sample of an update; the next full map runs it.
+- A map without times (older than opp_repl c480256) keeps the count of runs.
+- The text of V5 in `plan/pending/test-selection.md` of opp_repl changes with the code.
+- An update uses the opp_repl of its map (D9), so the change applies after the next full map. The
+  scheduled run writes one, because opp_repl changed.
+- Expected: the sample of a chart update needs about 18 min of run time and not 100 min (median). With
+  the speed of split 0 in the group of #1579 (8368 s of run time in 35 min), that is about 5 min of
+  tests and not about 25 min.
+- Not in this step: the cause of the first update in 3 splits that put all its work in split 0 (step
+  18). It stays open.
+
+### 3.22 The cheapest run for the static objects of rule R4 (step 22)
+
+Facts (2026-12-04, script `/var/tmp/claude-mq-test/analysis/r4_v5.py`):
+
+- When a changed header holds a constructor or a destructor that every run of the map uses (a static
+  object), rule R4 of opp_repl selects one run: `get_shortest_run` (`test/test_map/select.py`) gives
+  the run with the exit code 0, a normal end and the fewest events. The kind then runs each test that
+  holds that run.
+- A chart test holds all simulations that its chart reads. In the chart map of 20bfe3ae26, the run with
+  the fewest events (20) belongs to the 4 charts of `showcases/wireless/pathloss/Pathloss.anf`, which
+  hold 1555 runs and 1577 s of run time. The run with the least time of its tests belongs to 2 charts
+  of `AutomaticMultipathConfigurationShowcase.anf` (TSN), with 1 run and 2 s.
+- In the checks of #1579, the chart map was 17 commits older than the base, and these commits changed
+  TCP headers. So R4 selected the 4 charts of `Pathloss.anf`, which took 2:49 min of the 5 min chart
+  job.
+- In the statistical and fingerprint maps, the run with the fewest events costs 4 s and 2 s, and the
+  cheapest run 1 s. So only the chart kind gains.
+
+Design:
+
+- opp_repl: R4 takes the run whose tests need the least time: the sum of `elapsed` of all runs of all
+  tests that hold the run. Of the runs with the same time, it takes the run with the fewest events. The
+  other conditions of `get_shortest_run` stay: the exit code 0, a normal end, and no own program. A
+  map without times keeps the fewest events.
+- The text of R4 in `plan/pending/test-selection.md` of opp_repl changes with the code.
+- A pull request selects with the opp_repl of its map (D9), so the change applies after the next full
+  map.
+- Expected: a static object in a changed header selects about 2 s of chart run time and not 26 min. So
+  the chart job of such a pull request runs its tests in seconds and not in 2:49 min.
+
+### 3.23 The packetdrill runs that start no simulation (step 23)
+
+Facts (2026-12-04, from the 8 maps of the group of #1579 and from inet-gpl 363e9ea):
+
+- Rule 4.3 of opp_repl selects each run of the map that did not end normally. In the 8 maps, only 3
+  runs did not end normally, all in the protocol map: the wrappers of the packetdrill scripts
+  `tcp/linux/tcp_user_timeout_user-timeout-probe`, `tcp/packetdrill/user_timeout/user-timeout-probe`
+  and `tcp/packetdrill/cubic/cubic-rack-reo-timeout-retrans-failed-incoming-data`. So each pull
+  request with a relevant change runs a protocol job for them. In #1579 that job took 2.5 min: 1.8 min
+  of setup and 10 s for the 3 tests.
+- These 3 are the only packetdrill wrappers with `expected-result: FAIL`. Each of the scripts changes
+  a `tc qdisc` in the middle of the script. `adjust_inet_run` of inet-gpl
+  (`tests/packetdrill/tcp/tcp.py`) blocks such a script, and `run_inet`
+  (`tests/packetdrill/suite.py`) then gives the verdict `INET_UNSUPPORTED_CONFIG` and starts no
+  simulation. The README of inet-gpl says the same. After a simulation, `run_inet` never gives this
+  verdict.
+- So the 3 runs take 0.15 to 0.25 s and write no profile, and `opp_test` ends with the exit code 2 for
+  the failed test. `is_normal_end` of opp_repl (`test/test_map/writer.py`) needs a profile, and for a
+  test with its own program also the exit code 0, because a crash also writes no profile.
+- No code of INET runs in these tests, so no change of INET can change their result. Only a change of
+  the script, of inet-gpl or of the wrapper can.
+
+Design:
+
+- INET: the protocol kind in `inet.opp` names the output line of a test program that started no
+  simulation: `PACKETDRILL <id>: FAIL (INET_UNSUPPORTED_CONFIG: ...)`.
+- opp_repl: the record of a run with its own program whose output has that line says that the run
+  started no simulation. Such a run ends normally without a profile, so rule 4.3 does not select it.
+  Rule N6 does not select it for a changed NED file either, because the run reads no NED file. Its own
+  files still select it (a changed `.test` file, rule E6), and so do the CI files (H6) and a change of
+  the environment.
+- The 3 tests stay `expected-result: FAIL`, because their feature is not in INET. They do not become
+  SKIP.
+- If inet-gpl changes the verdict line, the line does not match, and rule 4.3 selects the 3 runs again,
+  as now.
+- Order: opp_repl first, because the INET part has no effect without it. The INET commit can go into
+  the pull request of step 20: each group runs all tests, so one pull request saves one group.
+- The change applies with the first protocol map of a group after both parts, because a group installs
+  the head of the opp_repl branch `github_ci`.
+- Expected: a pull request whose change selects no other protocol test has no protocol test job (2.5
+  runner minutes). A pull request that selects no test of any kind is green after its environment
+  jobs, about 2.5 min sooner.
+
+### 3.24 More splits of the protocol and module tests in a group (step 24)
+
+Facts (2026-12-04, from the full groups of the day and the group of #1589):
+
+- Steps 2a and 6a of `plan/pending/test-run-outliers.md` shortened the fingerprint and chart jobs of a group
+  (#1580 and #1589). In the group of #1589, the longest job of each kind took: protocol 13 min (4 splits, 45
+  runner minutes), fingerprint 11 min (10 jobs), module 11 min (2 jobs), chart, statistical and unit 8 min. In the
+  8 full groups of the day, the 4 protocol splits took 7 to 13 min, and the longest one about 13 min each time.
+- In the longest protocol split of the group of #1589, the setup took 2 min, and 316 tests with 40.9 min of test
+  time ran in 10.5 min, about 4 at a time. No single test sets the length: the longest one took 81 s.
+- A full group has 29 test jobs and about 200 runner minutes, so on the 20 runners of the organization it needs
+  about 10 min or more, even with perfect packing.
+
+Design:
+
+- The full run of a group gives the protocol tests 6 splits and the module tests 3 splits; a pull request and a run
+  by hand keep 4 and 2. The environment job writes the number of splits (`split_count`), the test job gives it to
+  `--split-count`, and the job `Test map` takes the records of all splits, as step 17 does for the chart tests.
+- Expected: the longest protocol job about 9 instead of 13 min, the longest module job about 8 instead of 11 min,
+  for 3 more jobs and about 6 to 8 more runner minutes. Step 20 starts the map runs of a group after its required
+  checks, so the 3 more jobs do not wait for them. The fingerprint jobs (up to 11 min) and the 20 runners then set
+  the length of a group, about 10 to 11 min instead of 13.
+- Not in this step: the unit job (8 min), which one test sets (`tests/unit/ConvolutionalCoder_1.test`, step 3 of
+  `plan/pending/test-run-outliers.md`); more splits wait for the runners of fw (step 19).
+
 ## 4. Steps
 
 Each step is one pull request (or one opp_repl push), and the user approves each one.
@@ -426,12 +1168,17 @@ the merge queue, then the merge queue in INET.
   the old landing back. The first queued pull request is this record of the plan, by the choice of
   the user: it runs the opp kinds in full, the enforcement tests and `Check: merge group`, and the
   fingerprint, statistical and chart workflows pass it at once (no relevant path).
-- [ ] 6B. When the runs after a push agree with the queue for some days: the full runs on a push
-  stop, and `Master green`, `master_green.py` and their text retire (85 places in 16 files). The
-  badges of the README then need a new source: a badge of a workflow shows its last run on
-  `master`, which would stay the last full run after a push. After step 11, the fingerprint push
-  run has no task that the group does not do (3.10). The user chose on 2026-12-01 to start 6B
-  directly after the landing of step 11, without the days of agreement.
+- [x] 6B. The runs after a push stop, and `Master green` retires (3.11). The user chose on
+  2026-12-01 to start 6B directly after the landing of step 11, without the days of agreement.
+  After step 11, the fingerprint push run has no task that the group does not do (3.10). Checked
+  locally, each step with the `run` text of the branch in a fresh workspace: the coverage build of
+  `Build: Linux` in the CI image (14 s with the coverage ccache of the local run of 8B, 2070 of
+  2071 hits); the path steps of the 9 test workflows for two groups, a pull request and a run by
+  hand (36 cases, with the API of GitHub); the steps of the fingerprint job `Environment and test
+  map` for a group and a pull request; the step of the push check that marks the required contexts,
+  with a stub of `gh`; the 623 enforcement tests; `check-required-contexts.sh`; and each shields.io
+  badge of the new README on the head of `master`.
+  Landed through the merge queue on 2026-12-02 as #1559 (ddf0ff7c0d, df09f9bf69, 125e57f453, 2b2204778d and 52adbef18c).
 - [x] 6C. The runs of the groups that are gone stop. GitHub does not stop the runs of a group of the
   merge queue when the group is gone. The Actions event `merge_group` has only `checks_requested`;
   the event `destroyed` exists only as a webhook. On 2026-12-01 at 15:11 UTC, the new group of #1502
@@ -462,17 +1209,13 @@ the merge queue, then the merge queue in INET.
     group also starts after a landing, so it would cancel the job `Test map` of the group that
     landed, and it would be wrong with `max_entries_to_build` above 1.
   Landed through the merge queue on 2026-12-01 as #1549 (dae62a7a72, 7b233c6e66 and e91b136d71).
-- [ ] 7. The container image: the prototype and its measurement, then all jobs (3.5). The
-  prototype is on the branch `topic/ci-image-prototype` (pushed on 2026-11-30): the Containerfile
-  `_scripts/github/ci-image/Containerfile` and a workflow that builds the image as
-  `ghcr.io/inet-framework/inet-ci:prototype` and measures the setup three times each on the runner,
-  on the runner with a shorter apt list, and in the image. Locally with podman, the image has 1.91
-  GB, and the setup in it takes 29 s on 32 cores. The local run of 8B found that the image needs
-  more than the apt list of the jobs: the runner of GitHub has `gawk`, `ping` and `killall`, and 4
-  module tests call them (`IPv4_dont_fragment_drop_reason`, `AarfRateControlPerReceiver_1`,
-  `ExternalProcess_2` and `ExternalProcess_3`). In the image, the first three fail, and
-  `ExternalProcess_3` does not end, because its `ping` never stops; the packages `gawk`,
-  `iputils-ping` and `psmisc` repair all four. No other command of the opp tests is missing.
+- [x] 7. The built omnetpp from the cache for all jobs (3.5). The prototypes are on the branch
+  `topic/ci-image-prototype`: two images with their measurement, and the workflow
+  `ci-omnetpp-cache-prototype.yml`, which measures the cache of a built omnetpp. With it, a debug
+  test job needs about 70 to 81 s up to its first test instead of 147 to 173 s. It comes after step
+  12, and the user chose the cache instead of the image on 2026-12-02. #1564 left the merge queue on
+  2026-12-02 before its landing, because its tree had no `.git` (3.5).
+  Landed through the merge queue on 2026-12-03 as #1564 (33a9444c6c, 3ce13e4705 and 5a5ece5fff).
 - [x] 7A. More tries of apt for each package (3.5). On 2026-12-01, two groups of the merge queue
   failed in the installation of the packages and not in a test, and each failed group removed its
   pull request from the queue: the group of #1502 at 14:27 (a module split) and the group of #1547
@@ -577,7 +1320,7 @@ the merge queue, then the merge queue in INET.
   of 81 s on 4 cores and gave the same selection; the test step of a group cloned during the build
   of INET and did not wait; the INFO level gives 6 to 11 more lines.
   Landed through the merge queue on 2026-12-02 as #1553 (814318a3fc, 3abc6fd461, 2db0b61f3b and af518cbc97).
-- [ ] 11. The maps at the landing, and no run for a push that cannot change a result (3.10): the
+- [x] 11. The maps at the landing, and no run for a push that cannot change a result (3.10): the
   statistical and chart runs after the landing job and their map workflows read the files of the
   push, the full run of a group writes the fingerprint map, and the statistical and chart map
   workflows also start for each group. Checked locally, each step with the `run` text of the
@@ -589,6 +1332,167 @@ the merge queue, then the merge queue in INET.
   splits, check V4 with the previous full run 46635060797); the new conditions of the fingerprint
   job `Test map` and of the matrix for each event; and the step "Decide if the run records" of the
   map workflows for the three groups of 2026-12-01 and 4 landings.
+  Landed through the merge queue on 2026-12-02 as #1554 (d46d35f2ff, ecc37d14e7, fb8956ccc8 and 7732f3e1a0).
+  The group of #1554 (af518cbc97) ran the new workflows: its fingerprint job `Test map` wrote
+  `test-map-fingerprint` (11 MB), and the statistical and chart map workflows ran an update for the
+  group (runs 46890506176 and 46890505985). The group changed the CI files of the chart kind, so the
+  chart update ran all 236 chart tests in coverage mode, in its one job `Records` (2 h 49 min); the
+  chart map runs after the landings of 2026-12-02 took 0.5 to 2.5 h each, and the full run each
+  night 3 h. These runs are not on the critical path, but each keeps one of the 20 runners.
+- [x] 12. Fewer jobs for each update of a pull request (3.12): the test job of each kind runs only
+  when it tests, and the path job of each kind with an environment job becomes a step of that job.
+  It comes after 6B, by the choice of the user on 2026-12-02. Checked locally, with the `run` text
+  of the branch: the rule of the aggregate job of the 9 workflows for 7 cases (a test job that
+  passed, failed or was cancelled, a skipped test job with and without a test, a failed earlier
+  job); the references of each job to the outputs and the results of other jobs; the paths step
+  of the 8 environment jobs for two groups, a pull request and a run by hand, and for the groups
+  also the step "Select the tests" (the group of the Claude workflows gives `build=false` in each
+  kind); `check-required-contexts.sh` and the 623 enforcement tests.
+  Landed through the merge queue on 2026-12-02 as #1561 (2b17a2fb1f, 0efda22c87 and 42c2433176).
+- [x] 13. The splits of the statistical and chart tests of a pull request (3.13): the job
+  `Environment and test map` selects once, and the test job runs only the used splits. The user
+  chose it on 2026-12-02, after the checks of #1564. It comes after step 7. Checked locally, with
+  the `run` text of the branch: the step "Select the tests" of both environment jobs in fresh
+  workspaces of the CI image, with the maps of 42c2433176, the built tree of step 7 and opp_repl of
+  the maps, for three pull requests (all tests after a change of the CI files: 3 of 3 splits; a
+  change of one function: 1 statistical and 4 chart tests, 1 split; a change of a file that no run
+  uses: no test job) and for its early exits; the arguments of the test command for each split; the
+  rule of the aggregate job for 7 cases; the references of each job to the outputs of the
+  environment job; the 623 enforcement tests. This test found the missing `.git` of the tree of
+  step 7 (3.5).
+  Landed through the merge queue on 2026-12-03 as #1567 (f6d9bbfc58, d66e3b5430 and 98e4aba6a6).
+- [x] 14. The packages from the cache (3.14): each job installs its packages from a snapshot in the
+  cache, which `Build: Linux` saves on `master` for each runner image. The user chose it on
+  2026-12-03, after the measurement of the apt downloads. It comes after step 13. Checked locally: the
+  script in fresh containers of `ubuntu:26.04` (the snapshot, the installation from it without a
+  network, the fallback to the mirror); the step "Run unit tests" of the new `unit-tests.yml` in a fresh
+  workspace of the CI image after the installation from a snapshot (3 s, no download, 160 of 160 tests
+  passed); the packages and the coverage condition of each removed apt block; the checkout of INET
+  before each action step; the 623 enforcement tests.
+  Landed through the merge queue on 2026-12-03 as #1569 (97b6202451, 6669b4fc16, 03d87008bc,
+  f846407f3d and a296804807). The run of `Build: Linux` by hand after the landing (47122230840) saved
+  the snapshot `apt-ubuntu26-20261129.15.1-5e549c054d11` (152 MB) in 37 s. Its job `omnetpp` installed
+  from it without a download in 26 s, and saved the tree of the new runner image 20261129.15.1.
+- [ ] 15. No second run of the same tree in the group (3.15): a group passes a kind at once when the
+  checks of the pull request ran all tests of the kind on the same tree and with the same environment,
+  and its map comes from their records. The user chose it on 2026-12-03, after the checks and the
+  group of #1569. It comes after step 16. Before the work: count the pull requests of the last two
+  weeks whose checks ran all tests of a kind with the environment of their group.
+  Deferred by the user on 2026-12-04, after the count. From 2026-11-30 to 2026-12-03, 42 pull requests
+  landed, and 31 of them through the queue. 32 pairs of a pull request and a kind met all conditions
+  (the checks ran all tests of the kind and passed, with the same omnetpp and opp_repl commits and the
+  same tree as the group), but only 2 groups would have landed sooner: #1558 (53.9 min to 0) and #1567
+  (33.0 min to 0.2), together 87 min. In the other groups, a slower kind still ran. The step would
+  have saved about 1100 runner minutes. The conditions failed because of a different tree (26 pairs),
+  a different opp_repl commit (23) or both (34); 142 results of older runs have no selection line in
+  their logs. Checked on #1558: the same tree (357a4ea59a) and opp_repl (a42b288c6) in its checks and
+  its group, and 4726 of 4726 fingerprint tests selected. The data is in
+  `/var/tmp/claude-coverage-build/p5/step15/` (outside git).
+- [x] 16. A probe for a change of the CI files (3.16): rule H6 by use, the probe in the checks of a
+  pull request, the fields of the selection, the actions in the path lists, and the key of the omnetpp
+  tree with the hash of its scripts. opp_repl 83c9db9, daece0e and 5185d46 (branch
+  `topic/ci-file-selection`) and an INET pull request. The user asked for a better selection of CI
+  changes on 2026-12-03 and chose the step after its plan. It comes after step 14. Checked locally: the
+  opp_repl self tests (80 selection tests; the failure of `FileTraceLibraryTestCase` is on `main` too);
+  `opp_select_tests` with the real maps of a296804807 and `--ignore-environment`, opp_repl 1add703 with
+  the `inet.opp` of `master` against the new opp_repl with the `inet.opp` of the branch, for 5 changes
+  on a296804807. A change of `.github/actions/packages/action.yml` selected no test before, and now the
+  probe: 1 test of the fingerprint, module, unit, packet, queueing, statistical and chart tests each,
+  and 3 protocol tests (the runs of rule 4.3, so no probe test). A change of `cancel-old-group-runs.py`
+  selected all tests before, and none now. A change of `fingerprint-tests.yml` selected 4726
+  fingerprint tests before, and 1 now. A change of a function of `DhcpClient.cc` and of
+  `install-packages.sh` selected all tests before, and now the 3 fingerprint tests and the module test
+  of the function. The branch selected all tests before, and now 1 fingerprint and 1 module test; the
+  statistical and chart tests at C are not known, because `inet.opp` changed, so their splits select
+  again after the build, as before. Also checked: the new key from two folders; the summary line for a
+  probe, for null and without the key; the 623 enforcement tests.
+  Landed through the merge queue on 2026-12-03 as #1572 (ab498fb73a, a33125ef66, 5be011d6b7 and f0aa4f2fec).
+  On GitHub, the checks of the first CI pull request after the landing (#1573) failed: the fingerprint
+  probe was the half-duplex run of `ethernet-nonstandardspeed.ini` at 5 Gbps, which stops with the
+  ERROR that the store expects, so its time is the shortest. As the only selected ingredient of its
+  group, opp_repl gave it the expected result of the simulation (DONE), and it was an unexpected
+  ERROR; a full run checks it against the store. opp_repl 2a0ae28 (a single fingerprint test checks a
+  failed run against the store) and 4e56cb9 (the probe takes first a test whose runs ended with the
+  exit code 0) repair it, on `main` and `github_ci` since 2026-12-03. #1573 then ran all fingerprint
+  tests with the label `full-tests`.
+- [x] 17. Shorter jobs in the full run of a group (3.17): 8 coverage splits and 2 release splits of the
+  fingerprint tests, and 6 splits of the chart tests. The user chose it on 2026-12-03, after the
+  analysis of 22 groups. It comes after step 16. Checked locally: the matrix of the environment job of
+  the fingerprint tests for 4 events and 3 selections (8 and 2 splits only for the full run of a group
+  and of a scheduled run, else 4 for both modes), the coverage splits of the map job, the YAML of both
+  workflows, the 623 enforcement tests and the gate of the required contexts.
+  Found on 2026-12-03 during the checks of #1573: each chart split ran all 4752 simulations of all
+  chart tests (about 30 min in the group of #1572) and then only its 79 charts (30 s), because the
+  split of opp_repl took single chart tests and not their simulations. So the 3 chart splits of the
+  groups and of the pull requests (steps 4C and 13) did not shorten the chart job. opp_repl 9cd0918
+  splits the chart tests by folder and runs only the simulations of the folders of a split. The INET
+  chart map has 236 chart tests in 45 folders; the largest folder (`fragmentation`) has 110 of the 286
+  min of run time, so the longest chart split has that part with 3 or with 6 splits, about 12 instead
+  of 30 min. The 6 splits stay: the 3 more jobs cost only their setup.
+  Landed through the merge queue on 2026-12-03 as #1573 (c645d88b9a, beafb3dc3c and 4264b27f66).
+- [x] 14A. The snapshot of another runner image (3.14): a job on a runner image without its own
+  snapshot takes the newest snapshot of another image of the same release and package list, and the
+  key of the omnetpp tree holds only the hash of the package list. Proposed on 2026-12-03 after the
+  group of #1572, in which 40.0 of 58.4 min were apt on the image without a snapshot; the user asked to
+  continue the work while the queue ran. It comes after step 17. Checked locally: the snapshot of each
+  of two images installed in the other one with the script (0 downloads in 4 s; 379 downloads of the
+  missing files in 263 s, both from the lists of the snapshot); the key and the prefix; the outputs of
+  `actions/cache/restore@v5`; the tree key from two folders and after a change of the installation;
+  the YAML; the 623 enforcement tests.
+  Found on 2026-12-03 in the first group of #1574: chart split 3 failed on the chart "Comparison of
+  Eager and SAT" of `showcases/tsn/gatescheduling/sat/SatShowcase.anf` ("The result filter returned
+  no data"). The file also reads `../eager/results/Eager-#0.vec`, and the split of opp_repl 9cd0918
+  ran only the simulations of the folder of the `.anf` file. opp_repl c1a3eac (pushed with the OK of
+  the user) also runs the simulations of the folders of the inputs, and #1574 went into the queue
+  again. Without the new snapshot key, the apt of 3 chart splits took 6 to 26 min in that group, one
+  time. The 6 chart splits ran 2265, 828, 1565, 44, 36 and 14 simulations, and the longest test
+  phase took 10.5 min instead of about 30 min.
+  Landed through the merge queue on 2026-12-03 as #1574 (ab3cd68914, 1e73f1c50f and 6ccb90b60f).
+- [x] 18. The chart map in 3 splits (3.18): the `Records` job of `chart-test-map.yml` runs in 3
+  splits with opp_repl c1a3eac or newer, and a full run splits by the run times of a map. Proposed on
+  2026-12-03 after the chart split of opp_repl 9cd0918; the user asked for it on 2026-12-03, after
+  the first group of #1574. It comes after step 14A. Checked locally: the guard with the compare API
+  for 5 cases (c1a3eac: 3 splits; 9cd0918, 642ede321, an unknown commit and a skip run: 1); the
+  choice of the map for the run times in 4 cases; the loop over the records in the job `Test map` in 7
+  cases; the 3 splits of a full run on the INET tree with the map of 98e4aba6a6 (236 chart tests and
+  4752 simulations, 110, 88 and 88 min, each chart test in one split); the YAML; the 623 enforcement
+  tests.
+  Landed through the merge queue on 2026-12-03 as #1575 (a61108243e and b80b8a638b).
+  Found on 2026-12-03: a trivial change could not land since the merge queue came on 2026-11-30. The
+  ruleset of `master` held both the merge queue and the required checks, and its bypass worked only
+  through a pull request, so GitHub refused each direct push ("Changes must be made through the merge
+  queue"). With the OK of the user, the ruleset `master: merge queue` (28702012) now holds only the merge
+  queue, and maintainers and admins can always bypass it; `master: required checks` (28155693) keeps the
+  14 required checks, the protection against a deletion and the linear history, with its bypass only
+  through a pull request. The plan commit 26bbb76de9 then landed on the trivial path.
+  Checked after the landing (2026-12-04): the scheduled full map (run 47264006474, opp_repl cd8a1c0)
+  ran 3 splits of 53, 27 and 65 min, and the map of 7cc0f0fb5c with its 4751 runs was ready 68 min
+  after the start, instead of 95 to 168 min with one job. The first update in 3 splits (run
+  47317148815, the group of #1571) ran all its work in split 0: 215 chart tests and 216 simulations in
+  52 min, while splits 1 and 2 had no test. The cause is open; the queue does not wait for this
+  workflow, so it delays no landing.
+- [ ] 19. The groups on the self-hosted runners of fw (3.19). The user chose it on 2026-12-03.
+  Checked locally: actionlint on all workflows, no job of the 14 workflows keeps a fixed runner,
+  `check-pull-request.sh` and the 623 enforcement tests. A group on fw is not checked yet (3.19).
+  The user said on 2026-12-04 that a colleague removes `MERGE_QUEUE_RUNNER` and checks the first group
+  on fw at the weekend of 2026-12-05.
+- [ ] 20. The map runs of a group after its required checks (3.20). The user chose it on 2026-12-04,
+  after the test of the merge queue with #1579. Proposed order: after steps 21, 22 and the opp_repl
+  part of step 23, because step 21 makes the map runs short, and then their later start costs less.
+  The pull request also holds the INET commit of step 23 (3.23). If step 19 is checked
+  by then, its pull request also moves this plan to `plan/done` and changes the references to it in
+  `.github/` and `_scripts/github/` (the decision of the user on 2026-12-04).
+- [ ] 21. opp_repl: the random sample of a map update by time (3.21). The user chose it on 2026-12-04.
+- [ ] 22. opp_repl: the cheapest run for the static objects of rule R4 (3.22). The user chose it on
+  2026-12-04.
+- [ ] 23. The packetdrill runs that start no simulation (3.23): first opp_repl, then `inet.opp` in the
+  pull request of step 20. The user chose it on 2026-12-04.
+- [ ] 24. More splits of the protocol and module tests in a group (3.24): 6 protocol splits and 3 module splits in
+  the full run of a group. The user chose it on 2026-12-04, after the measurement of the group of #1589. Checked
+  locally: the step `Select the tests` of both workflows for 6 cases (a group: 6 and 3 splits; a pull request without
+  a relevant path, without a map, and with a map and a selection by count or by time, and a run by hand: 4 and 2
+  splits, and `--split-count` of the selection); the loop of the job `Test map` over the records of 6 and 3 splits,
+  and its error for a missing split; the YAML; the 623 enforcement tests.
 
 After each step: measure again the time to green of a small pull request and of `master`, and
 write the numbers here.
@@ -599,6 +1503,34 @@ requests: 9 pull requests landed with one entry each, 5 to 111 min after they en
 by hand). The required checks of a pull request took 12 to 57 min with free runners, and 114 to
 149 min from 12:00 to 15:30 UTC, when 8 pull requests selected all fingerprint and statistical
 tests with old maps (3.10). The fingerprint tests were the last check of 5 of 9 pull requests.
+
+Measured on 2026-12-03, from the 58 pull requests that landed from 2026-11-23 to 2026-12-02 (from
+the first run of the last head to the end of its last run, with the runs again): before the merge
+queue, the checks of 35 pull requests were green after 33 min (median), and a maintainer merged by
+hand. With the merge queue, the checks of 23 pull requests were green after 41.5 min (median), and
+each pull request needed 5 to 128 min from the queue to the landing (median 52 min). So the time from
+a push to the landing grew by the run of the group. The slow downloads of apt (3.14) and the single
+statistical and chart jobs of a pull request (3.13) are the largest causes.
+
+Measured on 2026-12-03 for #1569 (step 14), which changed only CI files: its checks ran all tests
+(rule H6) from 12:31 to 13:07 (36 min, 284 runner minutes), and its group ran all tests again from 13:09
+to the landing at 14:02 (53 min, more than 320 runner minutes). The jobs of the group waited 7 to 22
+min for a runner, because the checks of #1570 and #1571 held 17 to 18 of the 20 runners. So the time
+from the push to the landing was 91 min (3.15, 3.16).
+
+Measured on 2026-12-03 for #1572 (step 16): its checks ran all tests (its map named opp_repl 1add703)
+from 14:55 to 15:32 (37 min, 312 runner minutes), and its group from 15:33 to the landing at 16:32
+(58.4 min). The last job of the group, a coverage split of the fingerprint tests, spent 40.0 min in
+apt on the runner image without a snapshot and 13.1 min in its tests (step 14A). So the time from the
+push to the landing was 96 min.
+
+Measured on 2026-12-04 for #1579 (a log text in 3 handlers that no test runs, the test of the merge
+queue): its checks took 13.2 min, from 12:59 to 13:12. Six kinds selected no test, the protocol kind
+selected 3 (rule 4.3: their map runs did not end normally) and the chart kind 4 (rule R4, 3.22). The
+aggregate jobs of the chart and protocol tests waited 6.5 and 8.4 min for a runner, so without the
+waits the checks were green after about 7 min. The group ran from 13:46 to the landing at 14:07:54
+(21.5 min, 3.20), and the chart map of the group was ready at 14:36 (3.21). The measurements and the
+list of the other savings are in `/var/tmp/claude-mq-test/enhancements.md`.
 
 ## 5. Commits
 
@@ -885,3 +1817,197 @@ None of these commits changes a protocol, a model or a test.
   `statistical-test-map.yml`, `chart-test-map.yml`, `get-push-files.sh` (the type of the
   update), TR-CI-FULL-RUN. Check: the step "Decide if the run records" for three groups and 4
   landings.
+
+### Step 6B
+
+None of these commits changes a protocol, a model or a test.
+
+- **CT-6B-1** `plan: change: the facts and the design of step 6B`. Files:
+  `plan/pending/ci-turnaround.md`.
+- **CT-6B-2** `build: change: the Linux build saves the coverage ccache`. Purpose: the coverage
+  jobs of the groups keep a warm ccache when the fingerprint push run stops. Files:
+  `build-linux.yml`.
+- **CT-6B-3** `build: change: the test workflows no longer run after a push to master`. Purpose:
+  no second full run after each landing (285 to 446 runner minutes). Files: the six opp
+  workflows, `fingerprint-tests.yml`, `statistical-tests.yml`, `chart-tests.yml`, the two map
+  workflows (no `is-trivial`), TR-CI-SELECTION and `run-the-gates.md`.
+- **CT-6B-4** `build: change: Master green retires`. Purpose: `master` is green at each landing
+  through the queue, so no status waits for a full run after the push. Files:
+  `check-master-green.yml`, `master_green.py`, `test_master_green.py`, `check-push.yml`,
+  `test_required_contexts.py`, the enforcement README, `run-the-gates.md`, PR-LAND-WAIT and
+  TR-CI-FULL-RUN.
+- **CT-6B-5** `doc: change: the test badges show the group of the head of master`. Purpose: a
+  badge that changes after each landing without a push run. Files: `README.md`.
+
+### Step 12
+
+None of these commits changes a protocol, a model or a test.
+
+- **CT-12-1** `plan: change: the facts and the design of step 12`. Files:
+  `plan/pending/ci-turnaround.md`.
+- **CT-12-2** `build: change: a test job that has no test takes no runner`. Purpose: the test
+  split of a kind without a selected test or without a relevant path does not wait for a runner.
+  Files: the 9 test workflows (the job-level `if:` of the test job, the rule of the aggregate job).
+  Check: the conditions and the rule of the aggregate job for a test, no test, and a failed or
+  cancelled job.
+- **CT-12-3** `build: change: the environment job of each kind reads the paths of the change`.
+  Purpose: 8 jobs less for each update of a pull request and for each group. Files: the 8
+  workflows with an environment job, and the texts that name the path job. Check: the path steps
+  for the groups and the pull requests of 3.10 and 3.11, with the `run` text of the branch.
+
+### Step 7
+
+None of these commits changes a protocol, a model or a test.
+
+- **CT-7-1** `plan: change: the facts and the design of step 7`. Files:
+  `plan/pending/ci-turnaround.md`.
+- **CT-7-2** `build: change: the Linux build saves the built omnetpp`. Purpose: the cache has the tree for
+  the head of omnetpp and the current runner image. Files: `build-linux.yml` (a job that builds and saves
+  the tree when the cache does not have it, a run each night). Check: the `run` text of the steps in a
+  fresh workspace, and a run by hand on GitHub.
+- **CT-7-3** `build: change: the jobs restore the built omnetpp`. Purpose: about 75 to 90 s less in each
+  job that builds INET. Files: the jobs that configure and build omnetpp (the key from the omnetpp commit
+  and the runner image, the restore of the tree, the fallback to the configuration and the build), the
+  composite action that does it, and the script that configures omnetpp. Check: each changed job in a fresh workspace, with and
+  without a tree, and a run by hand on GitHub.
+
+### Step 13
+
+None of these commits changes a protocol, a model or a test.
+
+- **CT-13-1** `plan: change: the facts and the design of step 13`. Files:
+  `plan/pending/ci-turnaround.md`.
+- **CT-13-2** `build: change: the statistical jobs of a pull request run in the splits of the selection`.
+  Purpose: a pull request that selects many statistical tests runs them in up to 3 splits, and one
+  without a selected test starts no test job. Files: `statistical-tests.yml`. Check: the step "Select
+  the tests" of the environment job in a fresh workspace, for a selection of all tests, of some tests
+  and of no test; the conditions of the jobs.
+- **CT-13-3** `build: change: the chart jobs of a pull request run in the splits of the selection`.
+  Purpose: as CT-13-2, for the chart tests. Files: `chart-tests.yml`. Check: as CT-13-2.
+
+### Step 14
+
+None of these commits changes a protocol, a model or a test.
+
+- **CT-14-1** `plan: change: the facts and the design of step 14`. Files:
+  `plan/pending/ci-turnaround.md`.
+- **CT-14-2** `build: change: the Linux build saves the packages of the jobs`. Purpose: the cache has
+  the snapshot of the packages for the current runner image. Files: the composite action
+  `.github/actions/packages`, the script `_scripts/github/install-packages.sh`, and `build-linux.yml`
+  (the new job `packages` saves the snapshot, and the job `omnetpp` installs from it). Check: the
+  script in fresh containers of the runner image, with and without a snapshot, and with a snapshot but
+  without a network; a run by hand on GitHub.
+- **CT-14-3** `build: change: the jobs of the opp kinds install the packages from the cache`. Purpose:
+  no download of packages in the jobs of the fingerprint, module, packet, protocol, queueing, unit and
+  validation tests. Files: these 7 workflows. Check: each changed job in a fresh workspace, with and
+  without a snapshot.
+- **CT-14-4** `build: change: the statistical and chart jobs install the packages from the cache`.
+  Purpose: as CT-14-3, for the statistical and chart tests and their maps. Files:
+  `statistical-tests.yml`, `chart-tests.yml`, `statistical-test-map.yml`, `chart-test-map.yml`. Check:
+  as CT-14-3.
+- **CT-14-5** `build: change: the other jobs install the packages from the cache`. Purpose: as
+  CT-14-3, for the job `main` of `Build: Linux`, the baseline attribution, the coverage tests and the
+  feature tests. Files: `build-linux.yml`, `check-baseline-attribution.yml`, `coverage-tests.yml`,
+  `feature-tests.yml`. Check: as CT-14-3; the feature tests run only on GitHub.
+
+### Step 16
+
+None of these commits changes a protocol, a model or a test. Before the pull request: the push of
+opp_repl 83c9db9, daece0e and 5185d46 to `main` and `github_ci`.
+
+- **CT-16-1** `plan: change: the facts and the design of steps 15 and 16`. Files:
+  `plan/pending/ci-turnaround.md`.
+- **CT-16-2** `build: fix: a change of an action of the jobs runs their tests`. Purpose: a pull request
+  or a group that changes only an action tests the kinds that use it. Files: the 8 test workflows, the
+  2 map workflows and `validation-tests.yml`. Check: the path lists; the enforcement tests.
+- **CT-16-3** `build: fix: the key of the omnetpp tree names the scripts that build the tree`. Purpose:
+  a change of these scripts gives a new tree. Files: `_scripts/github/omnetpp-tree-key.sh`. Check: the
+  key from two folders; after the landing, a run of `Build: Linux` on `master` by hand saves the tree of
+  the new key.
+- **CT-16-4** `build: change: a change of a CI file selects a probe of the jobs that use it`. Purpose:
+  the checks of a CI change run a probe of the kinds that use the changed file. Files: `inet.opp`, the 8
+  test workflows (the summary line), `doc/project/rule/testing.md` (TR-CI-SELECTION). Check: the local
+  selection of step 16.
+
+### Step 17
+
+None of these commits changes a protocol, a model or a test.
+
+- **CT-17-1** `plan: change: the facts and the design of step 17`. Files:
+  `plan/pending/ci-turnaround.md`.
+- **CT-17-2** `build: change: the full fingerprint run of a group has 8 coverage splits and 2 release
+  splits`. Purpose: the longest fingerprint job of a group is about half as long. Files:
+  `fingerprint-tests.yml`. Check: the matrix for each event and selection; the coverage splits of the
+  map job; the first group after the landing writes a map from 8 records.
+- **CT-17-3** `build: change: the full chart run of a group has 6 splits`. Purpose: the longest chart job
+  of a group is about half as long. Files: `chart-tests.yml`. Check: the split count for each event;
+  the first group after the landing.
+
+### Step 14A
+
+None of these commits changes a protocol, a model or a test.
+
+- **CT-14A-1** `plan: change: the facts and the design of step 14A`. Files:
+  `plan/pending/ci-turnaround.md`.
+- **CT-14A-2** `build: change: the key of the omnetpp tree holds only the hash of the package list`.
+  Purpose: a change of the way of the installation keeps the tree. Files: `install-packages.sh` (the
+  command `list`), `omnetpp-tree-key.sh`. Check: the key from two folders, and the same key after a
+  change of the installation.
+- **CT-14A-3** `build: fix: a job on a runner image without a snapshot takes the snapshot of another
+  image`. Purpose: no download from the mirror during a rollout of a runner image. Files:
+  `install-packages.sh` (the key and the prefix), `.github/actions/packages/action.yml`. Check: the
+  snapshot of each of two images in the other one; after the landing, a run of `Build: Linux` by hand
+  and a group whose jobs on both images install from the snapshot.
+
+### Step 18
+
+None of these commits changes a protocol, a model or a test.
+
+- **CT-18-1** `plan: change: the facts and the design of step 18`. Files:
+  `plan/pending/ci-turnaround.md`.
+- **CT-18-2** `build: change: the records job of the chart map runs in 3 splits`. Purpose: the map of
+  a group is ready about 65 min after its start instead of 95 to 175 min. Files:
+  `chart-test-map.yml`. Check: the number of splits for each opp_repl commit; the map for the run
+  times of a full run; the records of all splits in the job `Test map`; after the landing, the first
+  full map in 3 splits and the first update in 3 splits.
+
+### Step 19
+
+None of these commits changes a protocol, a model or a test.
+
+- **CT-19-1** `plan: change: the facts and the design of step 19`. Files:
+  `plan/pending/ci-turnaround.md`.
+- **CT-19-2** `build: change: the jobs of a group run on the self-hosted runners of fw`. Purpose: the
+  jobs of the pull requests cannot hold back a landing (3.19). Files: the 14 workflows that a group
+  starts. Check: actionlint, and the first group on fw after `MERGE_QUEUE_RUNNER` is removed.
+
+### Step 20
+
+None of these commits changes a protocol, a model or a test.
+
+- **CT-20-1** `plan: change: the facts and the design of steps 20 to 23`. Files:
+  `plan/pending/ci-turnaround.md`.
+- **CT-20-2** `build: change: the map runs of a group wait for its required checks`. Purpose: the
+  required jobs of a group get the runners before the map runs (3.20). Files:
+  `statistical-test-map.yml`, `chart-test-map.yml`. Check: the wait in 4 cases (all required checks
+  passed, one failed, the timeout, an event other than `merge_group`); the YAML; the enforcement tests;
+  after the landing, the start of the `Records` jobs in the first group.
+- **CT-23-1** (step 23) `build: change: a packetdrill run that starts no simulation is a normal run of
+  the test map`. Purpose: rule 4.3 no longer selects the 3 packetdrill tests that INET cannot run
+  (3.23). Files: `inet.opp`. Check: with the opp_repl of step 23, the record of each of the 3 runs
+  ends normally, and a selection for a change of `src/` without a protocol test gives 0 protocol tests;
+  after the landing, the protocol map of the first group has no run that ended abnormally.
+- **CT-20-3** `plan: change: the plan of the time from a push to green is done`, only if step 19 is
+  checked. Files: `plan/pending/ci-turnaround.md` to `plan/done/ci-turnaround.md`, and the references
+  to it in `.github/` and `_scripts/github/`.
+
+### Step 24
+
+None of these commits changes a protocol, a model or a test.
+
+- **CT-24-1** `plan: change: the facts and the design of step 24`. Files: `plan/pending/ci-turnaround.md`.
+- **CT-24-2** `build: change: the full protocol run of a group has 6 splits`. Purpose: the longest protocol job of a
+  group is about 9 instead of 13 min. Files: `protocol-tests.yml`. Check: the outputs of the selection for each
+  event; the records of 6 splits in the job `Test map`; the first group after the landing.
+- **CT-24-3** `build: change: the full module run of a group has 3 splits`. Purpose: the longest module job of a group
+  is about 8 instead of 11 min. Files: `module-tests.yml`. Check: as for CT-24-2.

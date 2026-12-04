@@ -33,7 +33,7 @@ void TcpTahoe::established(bool active)
     TcpAlgorithmBase::established(active);
 
     // the record of ssthresh starts with the initial threshold, at the time of the establishment
-    conn->emit(ssthreshSignal, state->ssthresh);
+    conn->emitSsthresh(state->ssthresh);
 
     // RFC 6582 section 3.2, step 1, starts recover at the ISS; it starts one below, as
     // in Rfc6582Recovery, so that a loss of the first data segment gets a fast retransmit
@@ -62,7 +62,13 @@ void TcpTahoe::receivedAckForUnackedData(uint32_t firstSeqAcked)
     //
     // Perform slow start and congestion avoidance.
     //
-    if (state->snd_cwnd < state->ssthresh) {
+    // cwndLimitedSlowStart and cwndLimitedCongestionAvoidance, as Linux tcp_reno_cong_avoid():
+    // a window that the sender does not use does not grow, with the parameter of the phase.
+    if ((state->snd_cwnd < state->ssthresh ? state->cwndLimitedSlowStart : state->cwndLimitedCongestionAvoidance)
+        && !conn->isCwndLimited(state->snd_cwnd, state->ssthresh)) {
+        EV_DETAIL << "Not growing cwnd: not cwnd-limited\n";
+    }
+    else if (state->snd_cwnd < state->ssthresh) {
         EV_DETAIL << "cwnd <= ssthresh: Slow Start: increasing cwnd by SMSS bytes to ";
 
         // perform Slow Start. RFC 2581: "During slow start, a TCP increments cwnd
@@ -133,7 +139,7 @@ void TcpTahoe::resetToSlowStart(uint32_t flightSize)
     // RFC 5681 equation (4): "ssthresh = max (FlightSize / 2, 2*SMSS)"; section 3.1 warns
     // against cwnd, which can grow beyond the window of the receiver
     state->ssthresh = std::max(flightSize / 2, 2 * state->snd_mss);
-    conn->emit(ssthreshSignal, state->ssthresh);
+    conn->emitSsthresh(state->ssthresh);
     state->snd_cwnd = state->snd_mss;
     conn->emit(cwndSignal, state->snd_cwnd);
     EV_INFO << "Beginning slow start" << EV_FIELD(ssthresh, state->ssthresh) << EV_FIELD(cwnd, state->snd_cwnd) << EV_ENDL;
