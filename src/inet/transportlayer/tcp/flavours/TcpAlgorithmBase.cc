@@ -616,6 +616,13 @@ void TcpAlgorithmBase::ensureRexmitTimerArmed()
 
 void TcpAlgorithmBase::rttMeasurementComplete(simtime_t tSent, simtime_t tAcked)
 {
+    // a measurement from the send time also feeds the minimum RTT
+    conn->updateMinRtt(tAcked - tSent);
+    updateRttEstimate(tAcked - tSent);
+}
+
+void TcpAlgorithmBase::updateRttEstimate(simtime_t newRTT)
+{
     //
     // Jacobson's algorithm for estimating RTT and adaptively setting RTO.
     //
@@ -625,10 +632,6 @@ void TcpAlgorithmBase::rttMeasurementComplete(simtime_t tSent, simtime_t tAcked)
 
     // update smoothed RTT estimate (srtt) and variance (rttvar)
     const double g = 0.125; // 1 / 8; (1 - alpha) where alpha == 7 / 8;
-    simtime_t newRTT = tAcked - tSent;
-
-    if (newRTT > 0 && (state->minRtt == 0 || newRTT < state->minRtt))
-        state->minRtt = newRTT;
 
     simtime_t& srtt = state->srtt;
     simtime_t& rttvar = state->rttvar;
@@ -682,11 +685,17 @@ void TcpAlgorithmBase::rttMeasurementCompleteUsingTS(uint32_t echoedTS)
     ASSERT(state->ts_enabled);
 
     // Note: The TS option is using uint32_t values (ms precision) therefore we convert the current simTime also to a uint32_t value (ms precision)
-    // and then convert back to simtime_t to use rttMeasurementComplete() to update srtt and rttvar
+    // and then convert back to simtime_t to use updateRttEstimate() to update srtt and rttvar
     uint32_t now = conn->convertSimtimeToTS(simTime());
     simtime_t tSent = conn->convertTSToSimtime(echoedTS);
     simtime_t tAcked = conn->convertTSToSimtime(now);
-    rttMeasurementComplete(tSent, tAcked);
+    // The minimum RTT takes the RTT of the send times of the segments that the ACK
+    // delivers (TcpConnection::updateMinRtt()), not this one: the clock of the option has
+    // steps of 1 ms, so on a path with an RTT below 1 ms the minimum was 1 ms, and the
+    // rule of RACK for a retransmission whose RTT is below the minimum took the ACK of
+    // each retransmission as ambiguous (BD-81). Linux tcp_ack_update_rtt() prefers the
+    // RTT of the send stamps too.
+    updateRttEstimate(tAcked - tSent);
 }
 
 bool TcpAlgorithmBase::sendData(bool sendCommandInvoked)
@@ -709,7 +718,11 @@ bool TcpAlgorithmBase::sendData(bool sendCommandInvoked)
     // Therefore, a TCP SHOULD set cwnd to no more than RW before beginning
     // transmission if the TCP has not sent data in an interval exceeding
     // the retransmission timeout."
-    if (!conn->isSendQueueEmpty()) { // do we have any data to send?
+    // RFC 5681 section 4.1 restarts an idle connection; a connection with data in flight is
+    // not idle, also when it has sent nothing for a retransmission timeout, for example in
+    // a recovery or while it waits for its timeout, whose own response then reduces cwnd.
+    // Linux tcp_slow_start_after_idle_check() returns while packets are out (BD-79).
+    if (!conn->isSendQueueEmpty() && state->snd_una == state->snd_max) { // do we have any data to send, with none in flight?
         if ((simTime() - state->time_last_data_sent) > state->rexmit_timeout) {
             // RFC 5681, page 11: "For the purposes of this standard, we define RW = min(IW,cwnd)."
             if (state->init_cwnd_mode != 0 || state->initialCwndSegments != 0)
@@ -1109,11 +1122,11 @@ void TcpAlgorithmBase::countDuplicateAck(const TcpHeader *tcpHeader, uint32_t pa
             else if (state->snd_una == state->snd_max)
                 EV_DETAIL << "ACK looks duplicate but we have currently no unacked data (snd_una == snd_max)\n";
         }
-
-        // reset counter
-        state->dupacks = 0;
-        state->limitedTransmitBytes = 0;
-        conn->emit(dupAcksSignal, state->dupacks);
+        // DupAcks counts the duplicate ACKs "since the last cumulative acknowledgment"
+        // (RFC 6675 section 2), and only a cumulative ACK resets it (section 5); an ACK at
+        // SND.UNA that is no duplicate ACK, such as a data segment of the peer, does not
+        // (N3 of BD-54). Linux resets its count only when SND.UNA advances
+        // (tcp_reset_reno_sack()).
     }
 }
 
@@ -1205,6 +1218,41 @@ void TcpAlgorithmBase::segmentRetransmitted(uint32_t fromseq, uint32_t toseq)
 {
     if (seqLess(fromseq, toseq) && state->sentInfo.isInRange(fromseq))
         state->sentInfo.set(fromseq, toseq, simTime());
+    // RFC 6298 section 3: no RTT sample from a retransmitted segment. Only the timeout
+    // ended the measurement before, so a fast retransmit or a probe of the timed segment
+    // gave a sample from its first copy (BD-76).
+    cancelRttMeasurement(fromseq, toseq);
+    rearmRexmitTimerOnRetransmission(fromseq, toseq);
+}
+
+void TcpAlgorithmBase::rearmRexmitTimerOnRetransmission(uint32_t fromseq, uint32_t toseq)
+{
+    // RFC 6298 section 5: "An implementation MUST manage the retransmission timer(s) in
+    // such a way that a segment is never retransmitted too early, i.e., less than one RTO
+    // after the previous transmission of that segment." The timeout retransmits the
+    // segment at snd_una (5.4), and the timer ran from the last ACK of new data (5.3), so
+    // after a late fast retransmit it fired before the ACK of the retransmission could
+    // come back (BD-87). A retransmission of that segment outside a timeout (a fast
+    // retransmit, step (C), a retransmission of RACK, a probe) restarts the timer when it
+    // would expire sooner; the timeout itself has set it already (5.6). Linux
+    // tcp_xmit_retransmit_queue() rearms the timer when it retransmits the head.
+    if (!seqLE(fromseq, state->snd_una) || !seqLess(state->snd_una, toseq))
+        return;
+    // While the probe timeout runs in its place (RFC 8985 section 8), the probe rearms it.
+    // In a fast recovery there is no probe (section 7.2): a probe timeout that an ACK
+    // armed before the recovery gives its place back to the retransmission timer, as in
+    // Linux, where the two are one timer (BD-92).
+    if (tlpTimer->isScheduled()) {
+        if (!state->lossRecovery)
+            return;
+        cancelTimer(tlpTimer);
+    }
+    if (rexmitTimer->isScheduled()) {
+        if (rexmitTimer->getArrivalTime() >= simTime() + state->rexmit_timeout)
+            return;
+        cancelTimer(rexmitTimer);
+    }
+    conn->scheduleAfter(state->rexmit_timeout, rexmitTimer);
 }
 
 void TcpAlgorithmBase::cancelRttMeasurement(uint32_t fromseq, uint32_t toseq)
@@ -1212,7 +1260,7 @@ void TcpAlgorithmBase::cancelRttMeasurement(uint32_t fromseq, uint32_t toseq)
     // Karn's algorithm (RFC 6298 section 3); a connection with the timestamp option
     // starts no such measurement (dataSent())
     if (state->rtseq_sendtime != 0 && seqGE(state->rtseq, fromseq) && seqLess(state->rtseq, toseq)) {
-        EV_DETAIL << "Cancelling RTT measurement on rtseq=" << state->rtseq << ": the tail loss probe sends it again\n";
+        EV_DETAIL << "Cancelling RTT measurement on rtseq=" << state->rtseq << ": a retransmission sends it again\n";
         state->rtseq_sendtime = 0;
     }
 }

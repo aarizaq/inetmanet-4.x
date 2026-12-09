@@ -383,6 +383,8 @@ class INET_API TcpConnection : public SimpleModule
 
     /** Utility: adds SACKs to segments header options field */
     virtual TcpHeader addSacks(const Ptr<TcpHeader>& tcpHeader);
+    /** Whether the next segment carries SACK blocks: while out-of-order data stays (RFC 2018 section 4) */
+    virtual bool hasSacksToSend() const;
 
     /** Utility: get TSval from segments TS header option */
     virtual uint32_t getTSval(const Ptr<const TcpHeader>& tcpHeader) const;
@@ -442,6 +444,13 @@ class INET_API TcpConnection : public SimpleModule
      */
     virtual void markOutstandingLostOnRto();
 
+    /**
+     * In the recovery of a timeout, sends again the segments below snd_nxt that are
+     * marked lost and not sent again since the mark, from the lowest, within the given
+     * room, before the go-back goes on (RFC 6675 section 5.1). Returns the bytes sent.
+     */
+    virtual uint32_t retransmitLostInRtoRecovery(uint32_t room);
+
     /** Utility: retransmit all from snd_una to snd_max */
     virtual void retransmitData();
 
@@ -464,6 +473,9 @@ class INET_API TcpConnection : public SimpleModule
      * Returns the number of bytes sent.
      */
     virtual uint32_t sendSegment(uint32_t bytes);
+
+    /** Restores the MSS of the handshake when the timeout of PMTUD has passed since the last reduction (RFC 1191 section 6.3). */
+    virtual void restoreMssAfterPmtudTimeout();
 
     /** Puts the data of a SEND command into the send queue, and starts the busy time of TCP_INFO. */
     virtual void enqueueSendCommandData(Packet *packet);
@@ -604,6 +616,22 @@ class INET_API TcpConnection : public SimpleModule
     virtual uint32_t getFlightSize() const;
 
     /**
+     * Takes an RTT that was measured from a send time into the minimum RTT of the
+     * connection, RACK.min_RTT of RFC 8985 (Linux tcp_update_rtt_min()). The RTT of the
+     * timestamp option does not feed it: its clock has steps of 1 ms.
+     */
+    virtual void updateMinRtt(simtime_t rtt);
+
+    /**
+     * Resets DupAcks and the bytes of Limited Transmit after an ACK of new data (RFC 6675
+     * section 5: "If the incoming ACK is a cumulative acknowledgment, the TCP MUST reset
+     * DupAcks to zero"). When the recovery counted the ACK as a duplicate ACK too (an ACK
+     * with new SACK information, section 2), DupAcks is 1, and the data that step (3)
+     * sent at it beyond the sending by the window stays out of FlightSize.
+     */
+    virtual void resetDupAcksAfterAckOfNewData();
+
+    /**
      * Records the slow-start threshold in the signal ssthresh, as a double. The threshold
      * 0xFFFFFFFF stands for "no threshold" (RFC 5681 section 3.1: "arbitrarily high") and is
      * recorded as inf; every other value is recorded unchanged. All changes of ssthresh are
@@ -628,6 +656,12 @@ class INET_API TcpConnection : public SimpleModule
      * TCP options that every segment of the established connection carries.
      */
     virtual uint32_t calculateEffectiveMss();
+
+    /**
+     * The data of a full-sized segment that leaves now: the effective MSS, less the SACK
+     * option while out-of-order data stays (as Linux tcp_current_mss()).
+     */
+    virtual uint32_t calculateCurrentMss() const;
 
     /** mss = -1: snd_mss and the announced MSS take the MSS of the address family of the peer, 1460 for IPv4 and 1440 for IPv6 */
     virtual void resolveAddressFamilyMss();

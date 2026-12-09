@@ -54,6 +54,24 @@ class INET_API ITcpRecovery : public cObject
      * lost, so the newly lost data can be retransmitted.
      */
     virtual void reoTimeout() = 0;
+
+    /**
+     * Called for an ACK of new data outside a recovery, after SND.UNA advanced and
+     * before the window grows and new data goes out. A recovery that marks a loss
+     * while it processes the ACK (RACK, RFC 8985) starts the recovery here when this
+     * ACK showed a loss, and returns true; then this ACK neither grows the window nor
+     * goes through receivedAckForUnackedData().
+     */
+    virtual bool startRecoveryOnLoss() { return false; }
+
+    /**
+     * Called for an ACK of new data outside a recovery, when it started no recovery,
+     * after the window grew and before the sending by the window. RFC 6675 section 2
+     * counts an ACK with new SACK information as a duplicate ACK also when it moves
+     * SND.UNA, and step (3) of its section 5 may send new data by the pipe; with the loss
+     * detection of DupThresh, as RFC 8985 section 9.2 excludes RFC 6675 with RACK.
+     */
+    virtual void receivedAckForUnackedDataOutsideRecovery() {}
 };
 
 } // namespace tcp

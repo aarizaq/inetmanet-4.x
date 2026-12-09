@@ -166,14 +166,87 @@ the largest gain, but it changes figures of the documentation.
     group (run 47345190908): the 8 coverage splits took 5 to 10 min (10 to 17 before) and the 2 release splits 3 to
     5 min (5 to 8 before); the group took 11 min, because only the fingerprint kind ran. In a full group, the chart
     splits (up to 15 min) and the protocol splits (up to 13 min) now set the length.
-- [ ] 3. The opp test files of the ledger: `tests/unit/ConvolutionalCoder_1.test` (209 s), the TCP CUBIC HyStart
-  parameter tests, the IEEE 802.11 A-MPDU tests and the module tests.
+- [x] 3. The opp test files of the ledger: `tests/unit/ConvolutionalCoder_1.test` (209 s), the TCP CUBIC HyStart
+  parameter tests, the IEEE 802.11 A-MPDU tests and the module tests. Facts (2026-12-04, from the protocol, module
+  and unit maps of the group of #1591, 4d21b5cb26, and from runs on a local machine):
+  - The 383 tests that include `tests/protocol/tcp/parameter/ini/_base.ini` (350 parameter tests and 33 RFC tests)
+    run Cmdenv in the normal mode, the default of opp_test, so Cmdenv writes the log of each event. The slow tests
+    send megabytes (`TcpCubicHystartDetectDelay` sends 10 MB at 100 Mbps), and the log takes most of their time.
+    In the protocol map, the 424 tests of `tcp/parameter` and `tcp/rfc` take 20.8 of the 49.9 min of the kind.
+  - `tests/module/DHCP_2.test` simulates 379 events in 0.3 s. Its `%contains-regex` of the standard output has 21
+    gaps `.*` between 22 blocks of repeated lines, and opp_test searches with `re.DOTALL`. The search backtracks
+    through the combinations of the repeated lines of the 1 MB output: 27 s on the local machine, 88 s in the map.
+    A lazy `.*?` passes at once, but a missing block then takes 277 s instead of 25 s.
+  - The other entries of this step have other causes, and they go to step 5 (chosen by the user on 2026-12-04).
+  Design: `_base.ini` sets `cmdenv-express-mode = true` and `**.cmdenv-log-level = off`; a test that needs its log
+  sets the two keys itself, because the first line that matches a key wins. In `DHCP_2`, each gap and the block
+  after it become `(?=(\n.*?\n<block>))\N`: the lookahead takes the first next block, and Python does not backtrack
+  into a lookahead. For blocks in a fixed order, the first next block is always a correct choice, so the pattern
+  matches the same texts. An atomic group `(?>...)` does the same, but it needs Python 3.11, and OMNeT++ 6.x needs
+  only Python 3.10.
+  Checked (3.1): the 424 tests give the same verdicts with and without the new lines, in release and in coverage
+  mode (423 PASS and the expected FAIL of `Rfc9293ChecksumDefault`), and no `.test` file of them changes. In the
+  protocol map, 156 functions run only in these 424 tests; the new runs (records of the coverage mode, checked as one
+  group) run 153 of them, and the module tests run the other 3, the text functions of the log
+  `TcpSackRexmitQueue::detailedInfo` (8 runs), `DcTcpFamilyStateVariables::str` (10 runs) and
+  `TcpVegasStateVariables::str` (`tcp_vegas_ssthresh_1` and `tcp_vegas_steps_1`). The old and the new pattern of
+  `DHCP_2` give the same result for its output and for 5 changed copies of it (a block removed at 5 places): the
+  old one in 13 to 26 s each, the new one in 0.004 s. The simulation of `DHCP_2` does not change.
+  Expected: in coverage mode on the local machine, the 424 TCP tests take 9.1 instead of 13.9 min of CPU time
+  (−34 %), each HyStart test 6 to 8 instead of 24 to 34 s, and `DHCP_2` 0.7 instead of 31.5 s. In a group, about
+  7.5 runner minutes less for the protocol kind (about 1 min for each of its 6 splits) and 1.4 for the module kind.
+  Landed through the merge queue on 2026-12-05 as #1593 (3868ddf9e2 to cb333d25e9); the group took 23 min. Measured
+  in its group against the group of #1590, with the same tests in each split: the 6 protocol test phases took 28.4
+  instead of 34.8 min together (−18 %), 3.8 to 6.8 instead of 4.1 to 7.4 min; the 3 module test phases took 4.1 to
+  6.1 instead of 3.5 to 6.1 min (the module splits of the two groups hold other tests). The longest protocol split
+  holds most of the IEEE 802.11 tests of step 5.
 - [ ] 4. The limits of the statistical tests: the aspect `sim_time_limits` of the statistical kind (opp_repl and
   `inet.opp`), then the entries with long statistical runs, for example `examples/ospfv2/fulltest` (1000 s, 391 s),
   `examples/mpls/net37` (500 s) and `examples/inet/tcpthroughput` (240 s). New statistical baselines with their pins.
-- [ ] 5. Profiles of the 7 entries of the ledger with step 5, which have a high cost for each event: a profile in
+- [ ] 5. Profiles of the entries of the ledger with step 5, which have a high cost for each event: a profile in
   release mode, and its top functions in this plan. A repair of the model goes on its own branch, and it must keep
   all fingerprints. If the profile shows that the network or the setup is the cost, the entry goes to step 2, 4 or 6.
+  The entries from step 3 (2026-12-04):
+  - `tests/unit/ConvolutionalCoder_1.test`: 18.7 s in release mode and 86 s in coverage mode on the local machine.
+    85 % of the time is in INET: `BitVector::setBit` (29 %, a function of `BitVector.cc` for each bit),
+    `ConvolutionalCoder::updateTrellisGraph` (13 %), `BitVector::getBit` (8 %) and the encoder. A faster
+    implementation keeps the exact output that the test compares; fewer bits would change it.
+  - `tests/module/Polyhedron_5.test`: the convex hull of 1000 points and 1000 random points in it. No function runs
+    only in this test (nor in `Polyhedron_4`, with 100 points).
+  - The OSPF module tests (`ospf_backbone_and_2_stub`, `ospf_backbone_and_2_areas` and the `HostInterface` tests):
+    they run in express mode already, at about 5 k events in a second.
+  - `tests/module/Lan80211MobilityIndependence_1.test`: it runs `examples/wireless/lan80211` [TwoHosts] two times to
+    its limit with the log, and it reads only the lines of the mobility.
+  - The IEEE 802.11 protocol tests (`tests/protocol/wifi`, also `Ac_Ampdu`, `N_Ampdu` and `Ac_MultiTidBa` of the
+    ledger) write the log of each event, as the TCP tests did. With express mode and no log for all protocol tests,
+    the 104 wifi tests took 114 instead of 162 s in release mode (`Ac_Ampdu` 2.7 instead of 10.5 s, `N_Ampdu` 2.5
+    instead of 9.6 s), but 7 tests of `wifi/common` compare log lines and fail without the log.
+  The results (2026-12-07 and 2026-12-08). All changes are on master, except the one of OMNeT++:
+  - The coverage mode of the jobs compiles with `-O1` in place of `-O0` (#1608). All 3132 compared runs record the same
+    INET functions. The optimization showed three pointers into temporary IPv6 addresses, in TCP, BGP and OSPFv3; their
+    repair landed before it (#1607).
+  - The wifi protocol tests run without the log (#1609): 86 instead of 249 s in coverage mode with `-O1`. 12 tests keep
+    a log. `Polyhedron_5` takes 0.25 instead of 15.4 s, because it draws its random weights directly (#1609).
+  - `PingApp` searches all addresses with fewer casts, and `BitVector` has inline access to its bits (#1610):
+    `hierarchical` with 1280 hosts takes 10.9 instead of 15.5 s, and `ConvolutionalCoder_1` 12.6 instead of 16.8 s, in
+    release mode.
+  - The models of `showcases/ethernet/tenbaset1s` (a profile on 2026-12-08, for the chart tests of step 6).
+    `EthernetCsmaPhy` copied a checked pointer to the MAC at each reception, and `ChannelOwnerRecorder` searched for the
+    network node of the sender at each signal. Without both, its 89 runs need 30 % fewer instructions, and all results
+    stay the same. The profile has one more hot spot: in the two Utilization configs the queues are full, and the drop
+    of the last packet goes through the full queue two times, in `cQueue::get()` and `cQueue::remove()`. A repair of only
+    the first one saves 1 %, because the second one then loads the same queue elements. `cQueue` is in OMNeT++.
+  - Open: a result listener of OMNeT++ repeats a failed `dynamic_cast` for each object signal. The repair makes 15 INET
+    configurations 3 to 29 % faster. It is omnetpp #1549, which waits for a review.
+  - The 8 fingerprint coverage jobs of a full group took 40.7 instead of 63.9 min together, and the longest one 7.4
+    instead of 9.8 min (group of #1517 against #1607, both with warm caches).
+  - The group did not become shorter with this (16.2 and 15.7 min), because the 4 large runners of fw were the limit.
+    Each had 4 fixed cores, which were idle in the setup of its jobs. Since 2026-12-08, 8 large runners share all cores
+    (`omnetpp/fw-runner` f5d583a). In the next full group (#1613), the last job on fw ended after 10.1 min. fw had at
+    least 34 of its 61 GB free.
+  - The statistical tests were limited by the Python process of opp_repl, which converted the units of results that
+    have no units. Without the conversion (opp_repl 4c698ad, on `main` and `github_ci`), all 942 tests as one job on a
+    machine with 32 threads take 176 instead of 411 s. The gain in a group is not measured yet.
 - [ ] 6. The chart configs: first `fragmentation/parameterstudy.ini` and `tenbaset1s/omnetpp.ini`, then the other
   chart entries of the ledger. For each config: the new limit or iteration values, the new figures, the text of the
   showcase, and the approval of the maintainer; new chart baselines with their pins.
@@ -197,6 +270,15 @@ the largest gain, but it changes figures of the documentation.
     `main` and `github_ci`. Measured in its group (chart run 47364377663, release mode): the 6 test phases took
     7.0, 6.2, 4.3, 2.1, 1.6 and 1.6 min (12.3, 5.7, 4.7, 0.9, 0.3 and 0.3 before), and the longest chart job 8 min
     (about 15 before); all charts passed. The protocol splits (up to 13 min) are now the longest jobs of a group.
+  - [x] 6c. `fragmentation/parameterstudy.ini`: the studies OnlyPacketSize, Threshold and TxPower simulate 2 s instead
+    of 10 s (the figures were approved by the user on 2026-12-08). Measured in the CI image: the chart tests of the
+    showcase need 375 instead of about 1240 s of CPU time; with 5 s they need about 660 s, and with 1 s about 255 s.
+    With 2 s, the points of the 3 changed figures move by 0.05 Mbps on average and 0.64 Mbps at most (the steep part
+    of the SNIR curve). A 10 s run with other random numbers moves them by 0.04 and 0.24 Mbps, and 1 s by up to
+    1.11 Mbps. The text of the page stays. New baselines: 3 charts, 11 statistical results and 11 speed numbers.
+  - `tenbaset1s/omnetpp.ini` keeps its simulation time: with 1 s instead of 2 s, most measured numbers of the page
+    change. The charts read only 60 of its 89 runs, but an analysis file that names only these runs hides the others
+    from the user of the showcase, so its inputs stay (decided by the user on 2026-12-08).
 - [ ] 7. The measurement: the outlier list again from the next full maps, the time before and after for each entry
   in the ledger, the runner minutes of a group, and the longest splits of the fingerprint and chart tests.
 
@@ -251,23 +333,23 @@ The other 92 configs (3.5 min or less each) wait for the measurement of step 7.
 | [ ] | 38 | `examples/inet/tcpthroughput/omnetpp.ini [Experiment]` | 3.7 | fingerprint:1, statistical:1 | 162 s (66×) | 240s | 12.3 | 0 | 2, 4 |
 | [ ] | 39 | `showcases/wireless/fragmentation/parameterstudy.ini [OnlyPacketSizeDCFnofrag]` | 3.5 | chart:10, fingerprint:1, statistical:1 | 34 s (19×) | 10s | 12.4 | 0 | 2, 4, 6 |
 | [ ] | 40 | `showcases/ethernet/tenbaset1s/omnetpp.ini [PlcaUtilization]` | 3.5 | chart:2, fingerprint:1, statistical:1 | 116 s (66×) | 2.1s | 33.3 | 0 | 2, 4, 6 |
-| [ ] | 41 | `tests/unit/ConvolutionalCoder_1.test` | 3.5 | unit:1 | 209 s (191×) | - | 0.0 | 2 | 3, 5 |
-| [ ] | 42 | `tests/protocol/wifi/11ac/Ac_Ampdu.test` | 1.3 | protocol:1 | 76 s (57×) | - | 2.1 | 0 | 3 |
-| [ ] | 43 | `tests/module/Lan80211MobilityIndependence_1.test` | 1.1 | module:1 | 67 s (46×) | - | - | 0 | 3 |
-| [ ] | 44 | `tests/protocol/tcp/parameter/congestion/TcpCubicHystartDelayMinLinux.test` | 1.0 | protocol:1 | 60 s (45×) | - | 2.2 | 0 | 3 |
-| [ ] | 45 | `tests/protocol/tcp/parameter/congestion/TcpCubicHystartDetectNone.test` | 0.9 | protocol:1 | 51 s (39×) | - | 3.2 | 0 | 3 |
-| [ ] | 46 | `tests/protocol/tcp/parameter/congestion/TcpCubicHystartDetectDelay.test` | 0.9 | protocol:1 | 52 s (39×) | - | 3.2 | 0 | 3 |
-| [ ] | 47 | `tests/protocol/tcp/parameter/congestion/TcpCubicHystartDetectTrain.test` | 0.9 | protocol:1 | 52 s (39×) | - | 3.2 | 0 | 3 |
-| [ ] | 48 | `tests/module/DHCP_2.test` | 0.9 | module:1 | 54 s (38×) | - | 0.0 | 0 | 3 |
-| [ ] | 49 | `tests/protocol/tcp/parameter/congestion/TcpCubicHystartDetectBoth.test` | 0.8 | protocol:1 | 50 s (38×) | - | 3.3 | 0 | 3 |
-| [ ] | 50 | `tests/protocol/wifi/11n/N_Ampdu.test` | 0.8 | protocol:1 | 48 s (36×) | - | 3.1 | 0 | 3 |
-| [ ] | 51 | `tests/protocol/tcp/parameter/keepalive/TcpKeepAliveEnabledOnBusy.test` | 0.7 | protocol:1 | 45 s (34×) | - | 2.0 | 0 | 3 |
-| [ ] | 52 | `tests/protocol/tcp/parameter/congestion/TcpCubicHystartDelayMinOther.test` | 0.6 | protocol:1 | 36 s (27×) | - | 3.2 | 0 | 3 |
-| [ ] | 53 | `tests/module/Polyhedron_5.test` | 0.6 | module:1 | 33 s (23×) | - | - | 0 | 3, 5 |
-| [ ] | 54 | `tests/module/ospf_backbone_and_2_stub.test` | 0.6 | module:1 | 36 s (25×) | - | 5.0 | 0 | 3 |
-| [ ] | 55 | `tests/module/ospf_backbone_and_2_areas.test` | 0.6 | module:1 | 35 s (24×) | - | 5.1 | 0 | 3 |
-| [ ] | 56 | `tests/protocol/tcp/rfc/Rfc5681SsthreshRecordedAtHystartExit.test` | 0.5 | protocol:1 | 31 s (24×) | - | 3.3 | 0 | 3 |
-| [ ] | 57 | `tests/protocol/wifi/11ac/Ac_MultiTidBa.test` | 0.5 | protocol:1 | 31 s (24×) | - | 2.1 | 0 | 3 |
+| [ ] | 41 | `tests/unit/ConvolutionalCoder_1.test` | 3.5 | unit:1 | 209 s (191×) | - | 0.0 | 2 | 5 |
+| [ ] | 42 | `tests/protocol/wifi/11ac/Ac_Ampdu.test` | 1.3 | protocol:1 | 76 s (57×) | - | 2.1 | 0 | 5 |
+| [ ] | 43 | `tests/module/Lan80211MobilityIndependence_1.test` | 1.1 | module:1 | 67 s (46×) | - | - | 0 | 5 |
+| [x] | 44 | `tests/protocol/tcp/parameter/congestion/TcpCubicHystartDelayMinLinux.test` | 1.0 | protocol:1 | 60 s (45×) | - | 2.2 | 0 | 3 |
+| [x] | 45 | `tests/protocol/tcp/parameter/congestion/TcpCubicHystartDetectNone.test` | 0.9 | protocol:1 | 51 s (39×) | - | 3.2 | 0 | 3 |
+| [x] | 46 | `tests/protocol/tcp/parameter/congestion/TcpCubicHystartDetectDelay.test` | 0.9 | protocol:1 | 52 s (39×) | - | 3.2 | 0 | 3 |
+| [x] | 47 | `tests/protocol/tcp/parameter/congestion/TcpCubicHystartDetectTrain.test` | 0.9 | protocol:1 | 52 s (39×) | - | 3.2 | 0 | 3 |
+| [x] | 48 | `tests/module/DHCP_2.test` | 0.9 | module:1 | 54 s (38×) | - | 0.0 | 0 | 3 |
+| [x] | 49 | `tests/protocol/tcp/parameter/congestion/TcpCubicHystartDetectBoth.test` | 0.8 | protocol:1 | 50 s (38×) | - | 3.3 | 0 | 3 |
+| [ ] | 50 | `tests/protocol/wifi/11n/N_Ampdu.test` | 0.8 | protocol:1 | 48 s (36×) | - | 3.1 | 0 | 5 |
+| [x] | 51 | `tests/protocol/tcp/parameter/keepalive/TcpKeepAliveEnabledOnBusy.test` | 0.7 | protocol:1 | 45 s (34×) | - | 2.0 | 0 | 3 |
+| [x] | 52 | `tests/protocol/tcp/parameter/congestion/TcpCubicHystartDelayMinOther.test` | 0.6 | protocol:1 | 36 s (27×) | - | 3.2 | 0 | 3 |
+| [ ] | 53 | `tests/module/Polyhedron_5.test` | 0.6 | module:1 | 33 s (23×) | - | - | 0 | 5 |
+| [ ] | 54 | `tests/module/ospf_backbone_and_2_stub.test` | 0.6 | module:1 | 36 s (25×) | - | 5.0 | 0 | 5 |
+| [ ] | 55 | `tests/module/ospf_backbone_and_2_areas.test` | 0.6 | module:1 | 35 s (24×) | - | 5.1 | 0 | 5 |
+| [x] | 56 | `tests/protocol/tcp/rfc/Rfc5681SsthreshRecordedAtHystartExit.test` | 0.5 | protocol:1 | 31 s (24×) | - | 3.3 | 0 | 3 |
+| [ ] | 57 | `tests/protocol/wifi/11ac/Ac_MultiTidBa.test` | 0.5 | protocol:1 | 31 s (24×) | - | 2.1 | 0 | 5 |
 
 ## 6. Commits
 
@@ -320,3 +402,14 @@ store.
   Files: `tests/fingerprint/store.json`, the entries of `examples/inet/shutdownrestart/omnetpp.ini`.
 - Check of each commit: the kept runs and the runs of the other configs run each function of the fingerprint runs
   of today (the map of 4264b27f66); no kept entry changes.
+
+### Step 3
+
+None of these commits changes a model, a protocol or a baseline: the tests check the same, and the trailer of the
+test commits is `Change: tests | behavior.change | - | test-run-outliers`.
+
+- **TRO-3-1** `plan: change: the facts and the changes of step 3`. Files: `plan/pending/test-run-outliers.md`.
+- **TRO-3-2** `tests: change: the TCP parameter tests run without the log`.
+  Files: `tests/protocol/tcp/parameter/ini/_base.ini`.
+- **TRO-3-3** `tests: change: the regex check of DHCP_2 does not backtrack`. Files: `tests/module/DHCP_2.test`.
+- Check of each commit: the check of an opp test in 3.1, with the evidence of step 3 in the body.

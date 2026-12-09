@@ -4,9 +4,8 @@ on:
   # a pull request runs the tests that its change can affect (TR-CI-SELECTION); the commit of a group of the merge queue
   # gets the full run (TR-CI-FULL-RUN) when it changes a path that can change a result of these tests, and else the
   # check passes at once
+  # no branch filter: a pull request on top of another one gets its tests before the other one lands (TR-CI-SELECTION)
   pull_request:
-    branches:
-      - master
   merge_group:
   workflow_dispatch:
     # nothing
@@ -21,11 +20,13 @@ concurrency:
 # which take the GitHub runners of the organization, cannot hold back a landing: the jobs that build and test on
 # the large runners (label fw-large), the others on any runner of fw (label fw). The repository variable
 # MERGE_QUEUE_RUNNER=github sends the groups to ubuntu-latest, for example while fw is down.
+# MERGE_QUEUE_RUNNER=both lets a group use both: the job environment sends the test jobs of this workflow to
+# ubuntu-latest when enough runners of GitHub are free (3.26 of plan/done/ci-turnaround.md).
 jobs:
   environment:
     name: Environment and test map
     # Its first step reads the paths of the change; its other steps run only for a change with a path that can
-    # change a result (step 12 of plan/pending/ci-turnaround.md).
+    # change a result (step 12 of plan/done/ci-turnaround.md).
     runs-on: ${{ fromJSON(github.event_name == 'merge_group' && vars.MERGE_QUEUE_RUNNER != 'github' && '["self-hosted", "linux", "fw"]' || '"ubuntu-latest"') }}
     permissions:
       contents: read
@@ -34,6 +35,8 @@ jobs:
     outputs:
       # the paths of the change: relevant when a path can change a result
       relevant: ${{ steps.paths.outputs.relevant }}
+      # the runners of the test jobs of a group of the merge queue: fw or github
+      pool: ${{ steps.pool.outputs.pool }}
       map: ${{ steps.map.outputs.found }}
       omnetpp_commit: ${{ steps.commits.outputs.omnetpp_commit }}
       opp_repl_commit: ${{ steps.commits.outputs.opp_repl_commit }}
@@ -42,7 +45,7 @@ jobs:
       splits: ${{ steps.select.outputs.splits }}
       build: ${{ steps.select.outputs.build }}
       split_used: ${{ steps.select.outputs.split_used }}
-      # the number of splits: 2, and 3 for the full run of a group of the merge queue
+      # the number of splits: 2, and for the full run of a group of the merge queue 3 on GitHub and 1 on fw
       split_count: ${{ steps.select.outputs.split_count }}
     steps:
       - name: Select the paths of the change
@@ -90,6 +93,29 @@ jobs:
           fetch-depth: 0
           filter: blob:none
           persist-credentials: false
+      - uses: actions/checkout@v6
+        if: github.event_name == 'merge_group' && vars.MERGE_QUEUE_RUNNER == 'both' && steps.paths.outputs.relevant == 'true'
+        with:
+          path: inet
+          sparse-checkout: _scripts/github
+          persist-credentials: false
+      - name: Select the runners of the test jobs
+        id: pool
+        if: github.event_name == 'merge_group' && steps.paths.outputs.relevant == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MERGE_QUEUE_RUNNER: ${{ vars.MERGE_QUEUE_RUNNER }}
+        run: |
+          case "$MERGE_QUEUE_RUNNER" in
+            github) pool=github ;;
+            both) pool=$($GITHUB_WORKSPACE/inet/_scripts/github/select-group-pool.sh "$GITHUB_SHA" 2> $RUNNER_TEMP/pool.txt) ;;
+            *) pool=fw ;;
+          esac
+          if [ -f $RUNNER_TEMP/pool.txt ]; then
+            cat $RUNNER_TEMP/pool.txt
+            cat $RUNNER_TEMP/pool.txt >> $GITHUB_STEP_SUMMARY
+          fi
+          echo "pool=$pool" >> $GITHUB_OUTPUT
       - name: Find the test map
         id: map
         if: github.event_name == 'pull_request' && steps.paths.outputs.relevant == 'true'
@@ -157,6 +183,7 @@ jobs:
         env:
           RELEVANT: ${{ steps.paths.outputs.relevant }}
           USE_MAP: ${{ steps.map.outputs.found }}
+          POOL: ${{ steps.pool.outputs.pool }}
           OPP_REPL_COMMIT: ${{ steps.commits.outputs.opp_repl_commit }}
         run: |
           # One selection for all splits (TR-CI-SELECTION of doc/project/rule/testing.md): the matrix of the test job
@@ -165,8 +192,12 @@ jobs:
           all='[0, 1]' count=2
           if [ "$GITHUB_EVENT_NAME" = merge_group ]; then
             # the full run of a group runs in 3 splits, so that its longest job is shorter: the module splits took up to 11 min
-            # (step 24 of plan/pending/ci-turnaround.md)
+            # (step 24 of plan/done/ci-turnaround.md)
             all='[0, 1, 2]' count=3
+            # on fw, a group has only 4 large runners for all its jobs, and each job has about 1.4 min of setup (3.26)
+            if [ "$POOL" = fw ]; then
+              all='[0]' count=1
+            fi
           fi
           if [ "$RELEVANT" != true ]; then
             # the job of split 0 reports, and its steps do not run
@@ -246,18 +277,18 @@ jobs:
     needs: environment
     # The job runs only when the job `Environment and test map` says that it tests: for a pull request with a
     # selected test, and for a group or a run by hand with a path that can change a result. Else it takes no
-    # runner, and the job `Module tests` passes (step 12 of plan/pending/ci-turnaround.md).
+    # runner, and the job `Module tests` passes (step 12 of plan/done/ci-turnaround.md).
     if: needs.environment.outputs.build == 'true'
-    runs-on: ${{ fromJSON(github.event_name == 'merge_group' && vars.MERGE_QUEUE_RUNNER != 'github' && '["self-hosted", "linux", "fw-large"]' || '"ubuntu-latest"') }}
+    runs-on: ${{ fromJSON(needs.environment.outputs.pool == 'fw' && '["self-hosted", "linux", "fw-large"]' || '"ubuntu-latest"') }}
     strategy:
       matrix:
         # TODO: add debug/release mode when it becomes supported
         # MODEs or executables based on command line arguments or envvars
-        # the full run of a group of the merge queue runs in coverage mode, which has all flags of the debug mode, and
+        # the full run of a group of the merge queue runs in coverage mode, which is the debug mode with -O1, and
         # records what each run uses, for the test map of the group commit (D12 of the opp_repl plan, step 8B of
-        # plan/pending/ci-turnaround.md); a pull request and a run by hand run in debug mode
+        # plan/done/ci-turnaround.md); a pull request and a run by hand run in debug mode
         mode: ${{ fromJSON(github.event_name == 'merge_group' && '["coverage"]' || '["debug"]') }}
-        # the full run in 2 splits, 3 in a group (steps 4C and 24 of plan/pending/ci-turnaround.md), so that the run
+        # the full run in 2 splits, 3 in a group (steps 4C and 24 of plan/done/ci-turnaround.md), so that the run
         # of a group takes the time of one split; a pull request starts only the splits that hold a selected test
         split: ${{ fromJSON(needs.environment.outputs.splits || '[0]') }}
       fail-fast: false
@@ -373,7 +404,7 @@ jobs:
           BUILD: ${{ needs.environment.outputs.build }}
         run: |
           echo "environment: $ENVIRONMENT, module-tests: $TESTS"
-          # the test job runs only when it tests (step 12 of plan/pending/ci-turnaround.md); a skipped test job
+          # the test job runs only when it tests (step 12 of plan/done/ci-turnaround.md); a skipped test job
           # passes when the job environment that it needs passed and says that no test runs
           if [ "$TESTS" = skipped ] && [ "$BUILD" != true ]; then
             TESTS=success
@@ -390,7 +421,7 @@ jobs:
     # whose tests did not pass never lands, so its map is of no use. The job is not part of the required check, so the
     # queue does not wait for it.
     if: github.event_name == 'merge_group' && needs.environment.outputs.relevant == 'true' && needs.module-tests.result == 'success'
-    runs-on: ${{ fromJSON(github.event_name == 'merge_group' && vars.MERGE_QUEUE_RUNNER != 'github' && '["self-hosted", "linux", "fw-large"]' || '"ubuntu-latest"') }}
+    runs-on: ${{ fromJSON(needs.environment.outputs.pool == 'fw' && '["self-hosted", "linux", "fw-large"]' || '"ubuntu-latest"') }}
     env:
       OPP_REPL_COMMIT: ${{ needs.environment.outputs.opp_repl_commit }}
       SPLIT_COUNT: ${{ needs.environment.outputs.split_count || 2 }}

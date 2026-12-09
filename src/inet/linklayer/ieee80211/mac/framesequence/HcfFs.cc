@@ -39,7 +39,8 @@ int HcfFs::selectHcfSequence(AlternativesFs *frameSequence, FrameSequenceContext
     auto qos = context->getQoSContext();
     auto frameToTransmit = qos->blockAckAgreementHandler ? context->getInProgressFrames()->peekFrameToTransmit() :
         context->getInProgressFrames()->getFrameToTransmit();
-    if (qos->ackPolicy->isBlockAckReqNeeded(context->getInProgressFrames(), qos->txopProcedure, qos->blockAckAgreementHandler))
+    if (context->hasOpeningBasicBarRetry() ||
+        qos->ackPolicy->isBlockAckReqNeeded(context->getInProgressFrames(), qos->txopProcedure, qos->blockAckAgreementHandler))
         return 1;
     return frameToTransmit && frameToTransmit->peekAtFront<Ieee80211MacHeader>()->getReceiverAddress().isMulticast() ? 0 : 1;
 }
@@ -63,13 +64,34 @@ bool HcfFs::isSelfCtsNeeded(OptionalFs *frameSequence, FrameSequenceContext *con
 
 bool HcfFs::hasMoreTxOps(RepeatingFs *frameSequence, FrameSequenceContext *context)
 {
+    if (context->hasOpeningBasicBarRetry())
+        return true;
     auto frames = context->getInProgressFrames();
     auto qos = context->getQoSContext();
     bool bar = qos->ackPolicy->isBlockAckReqNeeded(frames, qos->txopProcedure, qos->blockAckAgreementHandler);
     qos->preparedData.reset();
-    if (!bar && frameSequence->getCount() != 0 && qos->txopProcedure->getLimit() == 0 &&
-        context->isFragmentContinuation(frames->peekFrameToTransmit(), context->getNumSteps()))
-        return true;
+    if (bar && qos->blockAckVariant == BlockAckVariant::BASIC &&
+        (qos->txopProcedure->getProtectionMechanism() == TxopProcedure::SINGLE_PROTECTION ||
+         (qos->txopProcedure->getLimit() == 0 && qos->zeroLimitBasicReservationEnd > simTime())))
+        // BAR has its own admission check, independent of the reserved DATA identity.
+        // IEEE Std 802.11-2012, 9.19.2.2(f) and 9.19.2.4: a Basic BAR can follow protected DATA at zero limit.
+        return frameSequence->getCount() == 0 || qos->txopProcedure->getRemaining() > 0 ||
+            qos->zeroLimitBasicReservationEnd > simTime();
+    if (qos->txopProcedure->getProtectionMechanism() == TxopProcedure::SINGLE_PROTECTION) {
+        auto step = dynamic_cast<IReceiveStep *>(context->getLastStep());
+        bool followsBasicReply = step && step->getCompletion() == IFrameSequenceStep::Completion::ACCEPTED &&
+            dynamicPtrCast<const Ieee80211BasicBlockAck>(step->getReceivedFrame()->peekAtFront<Ieee80211MacHeader>());
+        if (followsBasicReply || qos->plannedBasicDataId != -1) {
+            auto next = frames->peekFrameToTransmit();
+            return next && next->getId() == qos->plannedBasicDataId && qos->txopProcedure->getRemaining() > 0;
+        }
+    }
+    if (!bar && frameSequence->getCount() != 0 && qos->txopProcedure->getLimit() == 0) {
+        auto next = frames->peekFrameToTransmit();
+        if (context->isFragmentContinuation(next, context->getNumSteps()) ||
+            context->isProtectedBasicFragmentContinuation(next, context->getNumSteps()))
+            return true;
+    }
     if (!bar && qos->prepareData) {
         auto preparation = qos->prepareData(context);
         if (preparation == DataPreparationResult::READY)
@@ -100,12 +122,9 @@ bool HcfFs::hasMoreTxOps(RepeatingFs *frameSequence, FrameSequenceContext *conte
             if (projectedStart >= deadline)
                 return false;
             // BAR precedes DATA in TxOpFs and does not use RTS.
-            if (!bar && context->getRtsPolicy()->isRtsNeeded(nextFrameToTransmit, nextFrameToTransmit->peekAtFront<Ieee80211MacHeader>()))
-            {
-                // Integer legacy RTS airtime requires its start on the deadline's microsecond grid.
-                if ((projectedStart - deadline).raw() % SimTime(1, SIMTIME_US).raw() != 0)
-                    return false;
-            }
+            if (!bar && context->getRtsPolicy()->isRtsNeeded(nextFrameToTransmit, nextFrameToTransmit->peekAtFront<Ieee80211MacHeader>()) &&
+                !txop->canEncodeRtsReservation(projectedStart))
+                return false;
         }
         return true;
     }

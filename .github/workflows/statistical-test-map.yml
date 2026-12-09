@@ -1,15 +1,16 @@
 name: "Test map: statistical"
 
-# The test map of the statistical tests, for the change-based test selection of opp_repl (its doc/test_map.md, and
-# its plan plan/pending/test-selection.md, sections 15.6 and 15.7). It runs for each group of the merge queue, on
-# master after the landing job of a landing outside the merge queue, and each night. A run for a group or after a
-# landing updates the map of an earlier run: it runs the selected statistical tests and a random sample of 5% of the
-# other runs in coverage mode, in the environment of that map, and records what each run uses. The queue pushes the
-# commit of a group that passed, so its map is the map of the new master. A run without a map with build tables, a run
-# by hand, and a scheduled run when master, omnetpp or opp_repl changed since the last full map run all statistical
-# tests with the newest omnetpp and opp_repl, and write a full map. The verdicts of these runs do not count:
-# statistical-tests.yml gives the verdict of each group in release mode, and the queue does not wait for this workflow.
-# The pull request jobs of statistical-tests.yml take the map from the artifact test-map-statistical.
+# The test map of the statistical tests, for the change-based test selection of opp_repl (its doc/test_map.md, and its
+# plan plan/pending/test-selection.md, sections 15.6 and 15.7). It runs for each group of the merge queue, on master
+# after the landing job of a landing outside the merge queue, and each night. A run for a group or after a landing
+# updates the map of an earlier run: it runs the selected statistical tests and a random sample of 5% of the run time
+# of the other runs in coverage mode, in the environment of that map, and records what each run uses. The queue pushes
+# the commit of a group that passed, so its map is the map of the new master. A run without a map with build tables, a
+# run by hand, and a scheduled run when master, omnetpp or opp_repl changed since the last full map run all
+# statistical tests with the newest omnetpp and opp_repl, and write a full map. The verdicts of these runs do not
+# count: statistical-tests.yml gives the verdict of each group in release mode, and the queue does not wait for this
+# workflow. In a group, the records start only after the required checks of the group passed. The pull request jobs of
+# statistical-tests.yml take the map from the artifact test-map-statistical.
 
 on:
   workflow_run:
@@ -19,7 +20,7 @@ on:
       - completed
     branches:
       - master
-  # the commit of a group of the merge queue: its map is ready at the landing or soon after it; the workflow is not a
+  # the commit of a group of the merge queue: its map is ready after the landing; the workflow is not a
   # required check, so the queue does not wait for it
   merge_group:
   schedule:
@@ -40,26 +41,27 @@ concurrency:
   group: statistical-test-map-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'merge_group' }}
 
-# A group of the merge queue runs each job on the self-hosted runners of fw, so that the jobs of pull requests,
-# which take the GitHub runners of the organization, cannot hold back a landing: the jobs that build and test on
-# the large runners (label fw-large), the others on any runner of fw (label fw). The repository variable
-# MERGE_QUEUE_RUNNER=github sends the groups to ubuntu-latest, for example while fw is down.
+# Each job runs on the runners of GitHub, also for a group of the merge queue, and not on the self-hosted runners of fw
+# that the required jobs of a group can take: the queue does not wait for this workflow, and its jobs held the large
+# runners of fw during the wait for the required checks and during the records (3.25 of plan/done/ci-turnaround.md).
 jobs:
   environment:
     name: Environment and test map
-    runs-on: ${{ fromJSON(github.event_name == 'merge_group' && vars.MERGE_QUEUE_RUNNER != 'github' && '["self-hosted", "linux", "fw"]' || '"ubuntu-latest"') }}
+    runs-on: ubuntu-latest
     permissions:
       actions: read # the test maps of the earlier runs
       contents: read
       pull-requests: read
+      checks: read # the required checks of a group
+      statuses: read
     outputs:
       # the commit of the run: the commit of the group, the landed commit, or the head of master
       commit: ${{ steps.commit.outputs.commit }}
       map: ${{ steps.map.outputs.found }}
       map_commit: ${{ steps.map.outputs.commit }}
       # update (a run of a group or of master with a map), full, or skip (a change that cannot change the map, or a
-      # scheduled run after which nothing changed)
-      run: ${{ steps.commits.outputs.run }}
+      # scheduled run after which nothing changed, or a group whose required checks did not pass)
+      run: ${{ steps.wait.outputs.run || steps.commits.outputs.run }}
       omnetpp_commit: ${{ steps.commits.outputs.omnetpp_commit }}
       opp_repl_commit: ${{ steps.commits.outputs.opp_repl_commit }}
     steps:
@@ -200,17 +202,40 @@ jobs:
           path: ${{ runner.temp }}/test-map
           if-no-files-found: error
           retention-days: 1
+      - name: Wait for the required checks of the group
+        id: wait
+        # A group lands only when its required checks pass, so its map is of use only then. The Records jobs start after
+        # these checks, so that they do not take the runners that the required jobs of the group need (3.20 of
+        # plan/done/ci-turnaround.md). The wait holds only this one runner. It stops at the timeout of the checks of
+        # the merge queue (120 min), and the run then records nothing.
+        if: github.event_name == 'merge_group' && (steps.commits.outputs.run == 'update' || steps.commits.outputs.run == 'full')
+        timeout-minutes: 130
+        env:
+          GH_TOKEN: ${{ github.token }}
+          COMMIT: ${{ steps.commit.outputs.commit }}
+        run: |
+          cd $GITHUB_WORKSPACE/inet
+          status=0
+          result=$(_scripts/github/wait-for-required-checks.sh "$COMMIT" 120) || status=$?
+          echo "$result"
+          echo "$result" >> $GITHUB_STEP_SUMMARY
+          if [ $status = 3 ]; then
+            exit 1
+          elif [ $status != 0 ]; then
+            echo "run=skip" >> $GITHUB_OUTPUT
+            echo "The group does not land, so the run records nothing." >> $GITHUB_STEP_SUMMARY
+          fi
 
   records:
     name: Records of split ${{ matrix.split }}
     needs: environment
     if: needs.environment.outputs.run == 'update' || needs.environment.outputs.run == 'full'
-    runs-on: ${{ fromJSON(github.event_name == 'merge_group' && vars.MERGE_QUEUE_RUNNER != 'github' && '["self-hosted", "linux", "fw-large"]' || '"ubuntu-latest"') }}
+    runs-on: ubuntu-latest
     # the weekly coverage run needs 44 and 55 minutes for the two splits of all tests
     timeout-minutes: 240
     strategy:
       matrix:
-        # the statistical tests need 18 minutes in release mode, and coverage mode is about 3 times slower
+        # the statistical tests need 18 minutes in release mode, and coverage mode was about 3 times slower with -O0
         split: [0, 1]
       fail-fast: false
     env:
@@ -240,8 +265,6 @@ jobs:
           path: ${{ runner.temp }}/test-map
       - run: mkdir -p /home/runner/work/ccache
       - uses: actions/cache/restore@v5
-        # fw mounts its shared ccache there
-        if: runner.environment == 'github-hosted'
         with:
           path: /home/runner/work/ccache
           key: native-coverage-ccache-${{ github.run_id }}
@@ -275,8 +298,9 @@ jobs:
           opp_checkout_test_baselines --load $INET_ROOT -p inet statistical
           echo "::endgroup::"
 
-          # -m coverage replaces the release mode that inet.opp gives the statistical tests
-          args=(--load $INET_ROOT -p inet -m coverage --no-build --split-count 2 --split-index $SPLIT
+          # -m coverage replaces the release mode that inet.opp gives the statistical tests; both jobs start, so --split-used
+          # gives each of them a part of a small update, which else runs in split 0 alone
+          args=(--load $INET_ROOT -p inet -m coverage --no-build --split-count 2 --split-index $SPLIT --split-used 2
                 --test-map-records $RUNNER_TEMP/records/test-map-records-$SPLIT)
           if [ "$RUN" = update ]; then
             args+=(--changes $CHANGES --test-map $RUNNER_TEMP/test-map --sample 0.05)
@@ -311,7 +335,7 @@ jobs:
     if: >-
       always() && needs.environment.result == 'success'
       && (needs.environment.outputs.run == 'update' || needs.environment.outputs.run == 'full')
-    runs-on: ${{ fromJSON(github.event_name == 'merge_group' && vars.MERGE_QUEUE_RUNNER != 'github' && '["self-hosted", "linux", "fw-large"]' || '"ubuntu-latest"') }}
+    runs-on: ubuntu-latest
     permissions:
       contents: read
       actions: read # the map of the earlier run

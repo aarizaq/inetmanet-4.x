@@ -598,6 +598,17 @@ or ACK in a fragmented exchange. For a constant one-way propagation delay
 of 1 µs, set it to 2 µs to account for the round trip. If the remaining reservation cannot
 cover a successor's ACK, the successor waits for a fresh grant.
 
+With Basic Block Ack and a zero TXOP limit, the holder uses the same reply airtime bound
+to size the RTS reservation, admit a BAR after SIFS, and reserve feedback in a fresh grant.
+By default, the bound is the longest Basic Block Ack PPDU among the local PHY modes that
+the holder can receive. When the peer's reply airtime is known, set
+``zeroLimitBasicBlockAckAirtimeBound`` on the holder to an upper bound on that airtime.
+For example, use ``78us`` if the AP always responds with a 78 µs PPDU. The holder also
+allows for its own predicted response airtime if that is greater. An airtime bound covers
+the response PPDU. HCF checks at initialization that an explicit bound plus the response
+SIFS fits the 32,767 µs Duration/ID limit. A conservative bound can leave unused
+reservation time after a faster reply.
+
 For example, a hypothetical 96-byte MPDU uses 9 Mbps during the RTS estimate but 6
 Mbps when DATA transmits. With 6 Mbps control responses, the reservation ends at 296 us, while the
 actual ACK ends at 340 us. Later mode queries can change the airtime, so the estimate does not
@@ -771,6 +782,22 @@ Single protection reserves only the current Compressed exchange. A later BAR can
    **.wlan[*].mac.qosStation = true
    **.wlan[*].mac.hcf.isBlockAckSupported = true
    **.wlan[*].mac.hcf.originatorAckPolicy.blockAckReqThreshold = 10
+
+Custom MAC policies can opt into airtime-bounded Basic Block Ack exchanges.
+An aggregation policy can implement ``ISizedMsduAggregationPolicy`` to select
+an aggregate prefix using the fit predicate for the complete MPDU. An ACK
+policy can implement ``IBasicBlockAckDataPreview`` to check a candidate and
+forecast its feedback. A subclass of the built-in policy uses its original
+packet-based eligibility method on each prepared aggregate. It can opt into
+length-only checks by overriding ``supportsBlockAckPolicyLengthPreview()``
+when its length and packet checks always agree. A QoS data service can implement
+``IBasicBlockAckDataPreparation`` to prepare a sized MPDU, preview its first
+fragment, and commit its queued sources only after admission. HCF skips
+these optional optimizations when the corresponding capability is absent.
+
+A custom ACK policy that supports a positive Basic feedback batching delay
+also implements ``IBasicBlockAckReqDeadlinePolicy``. It supplies the next
+absolute simulation time at which HCF needs to reconsider contention.
 
 .. _ug:sec:80211:rate:
 
@@ -1100,7 +1127,7 @@ The model does not contain:
 
 Control responses retain format violations under IEEE Std 802.11-2024, Clause 10.6.6.1. Ordinary HT ACK and HT Basic Block Ack responses lack the required exceptions. HT RTS requires HT CTS; VHT RTS without an HT Control field does not require a VHT response. An HT BAR alone does not permit HT Block Ack.
 
-HT short guard interval modes use the correct bitrate but retain the long symbol interval for duration. These limits prevent full VHT conformance under IEEE Std 802.11-2024, Clauses 11.38.1 and 21.1.1.
+The channel-width and capability-negotiation limitations prevent full VHT conformance under IEEE Std 802.11-2024, Clauses 11.38.1 and 21.1.1.
 
 Two behaviours differ from a real device. Management frames of a QoS
 station always use the voice access category. And when a node is shut down

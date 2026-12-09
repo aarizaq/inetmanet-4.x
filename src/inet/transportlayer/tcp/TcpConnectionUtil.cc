@@ -1149,6 +1149,7 @@ void TcpConnection::configureStateVariables()
     state->cwndLimitedCongestionAvoidance = tcpMain->par("cwndLimitedCongestionAvoidance");
     state->linuxZeroWindowProbe = !strcmp(tcpMain->par("zeroWindowProbe").stringValue(), "linux");
     state->linuxDuplicateAckWindowRule = !strcmp(tcpMain->par("duplicateAckWindowRule").stringValue(), "linux");
+    state->linuxBytesInFlight = !strcmp(tcpMain->par("bytesInFlightRule").stringValue(), "linux");
     state->nagle_enabled = tcpMain->par("nagleEnabled"); // Nagle's algorithm (RFC 896) enabled/disabled
     if (corkSockopt >= 0)
         state->tcp_cork = corkSockopt != 0; // TCP_CORK of this connection
@@ -1237,6 +1238,9 @@ void TcpConnection::configureStateVariables()
     if (maxReordering < (int)state->dupthresh)
         throw cRuntimeError("maxReordering must be at least dupthresh (%d), but it is %d", (int)state->dupthresh, maxReordering);
     state->maxReordering = maxReordering;
+    state->minRttWindow = tcpMain->par("rackMinRttWindow");
+    if (state->minRttWindow <= SIMTIME_ZERO && state->minRttWindow != -1)
+        throw cRuntimeError("rackMinRttWindow must be positive, or -1s for no window, but it is %s", state->minRttWindow.str().c_str());
     state->reordering = state->dupthresh; // dynamic DupThresh starts at the static value
     state->lossDetectionMode = !strcmp(tcpMain->par("lossDetectionMode"), "rack") ? 1 : 0;
     if (state->lossDetectionMode == 1 && !state->sack_support) {
@@ -1678,7 +1682,7 @@ void TcpConnection::sendFin()
     tcpAlgorithm->ackSent();
 }
 
-uint32_t TcpConnection::sendSegment(uint32_t bytes)
+void TcpConnection::restoreMssAfterPmtudTimeout()
 {
     // PMTUD (RFC 1191): if the probe timeout has elapsed since the last MSS reduction,
     // restore the original negotiated MSS to probe for increased path MTU.
@@ -1701,6 +1705,11 @@ uint32_t TcpConnection::sendSegment(uint32_t bytes)
         }
         state->pmtudLastMssReduction = -1;
     }
+}
+
+uint32_t TcpConnection::sendSegment(uint32_t bytes)
+{
+    restoreMssAfterPmtudTimeout();
 
     // FIXME check it: where is the right place for the next code (sacked/rexmitted)
     if (state->sack_enabled && state->afterRto) {
@@ -2007,6 +2016,12 @@ uint32_t TcpConnection::getDataSndUna() const
 
 bool TcpConnection::sendData(uint32_t congestionWindow)
 {
+    // The restore after the timeout of PMTUD comes before the segments of the burst are
+    // sized, so the first burst after the timeout has the MSS that it brings back, as Linux
+    // tcp_current_mss() takes the path MTU of the route before each push is sized; at the
+    // first segment, sendSegment() found the sizes of the burst taken already (BD-89).
+    restoreMssAfterPmtudTimeout();
+
     // MSG_MORE holds only for the SEND that brought it, not for a later send of an ACK
     bool msgMoreHold = state->msgMoreThisSend;
     state->msgMoreThisSend = false;
@@ -2055,14 +2070,30 @@ bool TcpConnection::sendData(uint32_t congestionWindow)
         return false;
     }
 
+    // in the recovery of a timeout, the segments that are marked lost again go first (BD-84)
+    bool rtoRecovery = state->afterRto
+            || (state->rtoRecoveryPoint != 0 && seqLess(state->snd_una, state->rtoRecoveryPoint));
+    if (state->sack_enabled && rtoRecovery && !state->lossRecovery) {
+        uint32_t resent = retransmitLostInRtoRecovery((uint32_t)effectiveWin);
+        if (resent > 0) {
+            effectiveWin -= resent;
+            if (effectiveWin < (int64_t)calculateCurrentMss())
+                return true;
+            buffered = sendQueue->getBytesAvailable(state->snd_nxt);
+            if (buffered == 0)
+                return true;
+        }
+    }
+
     // RFC 9293 section 3.8.6.2.1, the sender SWS avoidance (MUST-38): a segment of new
     // data smaller than the effective MSS goes out only if it carries all queued data
     // (rule (2)) or at least Fs = 1/2 of the largest window that the peer offered (rule
     // (3)); else it waits for a larger window, or for the override timeout (rule (4), the
     // persist timer, see TcpAlgorithmBase::sendData()). As BSD, the usable window is also
-    // limited by the congestion window, and a retransmission is never held.
+    // limited by the congestion window, and a retransmission is never held. The effective
+    // MSS counts the options of the segment, also the SACK option (section 3.7.1, BD-90).
     auto swsHold = [&] (int64_t usable, uint32_t queued) {
-        return !state->swsOverride && seqGE(state->snd_nxt, state->snd_max) && usable < state->snd_effmss
+        return !state->swsOverride && seqGE(state->snd_nxt, state->snd_max) && usable < calculateCurrentMss()
                && queued > usable && usable < state->max_window / 2;
     };
     if (swsHold(effectiveWin, buffered)) {
@@ -2354,6 +2385,48 @@ void TcpConnection::unsendWindowProbe()
     state->snd_nxt = state->snd_una;
 }
 
+uint32_t TcpConnection::retransmitLostInRtoRecovery(uint32_t room)
+{
+    // RFC 6675 section 5.1: "a TCP sender SHOULD use this SACK information when determining
+    // what data should be sent in each segment following an RTO", and "A relatively
+    // straightforward approach to 'filling in' the sequence space reported as missing
+    // should be a reasonable approach." The go-back sends from snd_nxt, so a retransmission
+    // of the go-back that the loss detection marks lost again (RACK clears its mark of
+    // retransmission) waited for the next timeout (BD-84). Linux retransmits in its state
+    // Loss the segments marked lost and not retransmitted from the head of the queue, within
+    // cwnd (tcp_process_loss(): REXMIT_LOST, tcp_xmit_retransmit_queue()).
+    std::vector<std::pair<uint32_t, uint32_t>> holes;
+    for (const auto& region : rexmitQueue->rexmitQueue) {
+        if (!seqLess(region.beginSeqNum, state->snd_nxt))
+            break;
+        if (region.lost && !region.rexmitted && !region.sacked)
+            holes.push_back(std::make_pair(region.beginSeqNum, region.endSeqNum));
+    }
+    uint32_t sentTotal = 0;
+    uint32_t oldSndNxt = state->snd_nxt;
+    for (auto& hole : holes) {
+        for (uint32_t seq = hole.first; seqLess(seq, hole.second);) {
+            uint32_t bytes = std::min(hole.second - seq, state->snd_effmss);
+            if (sentTotal + bytes > room)
+                break;
+            EV_INFO << "In the recovery of the timeout, the segment at " << seq << " is marked lost again: it goes before the go-back\n";
+            if (state->ect)
+                state->rexmit = true; // RFC 3168: no ECT on retransmissions
+            state->snd_nxt = seq;
+            uint32_t sent = sendSegment(bytes);
+            if (state->ect)
+                state->rexmit = false;
+            if (sent == 0)
+                break;
+            tcpAlgorithm->segmentRetransmitted(seq, seq + sent);
+            sentTotal += sent;
+            seq += sent;
+        }
+    }
+    state->snd_nxt = oldSndNxt;
+    return sentTotal;
+}
+
 void TcpConnection::markOutstandingLostOnRto()
 {
     if (rexmitQueue == nullptr || rexmitQueue->getQueueLength() == 0)
@@ -2496,14 +2569,26 @@ bool TcpConnection::sendTlpProbe()
         tcpAlgorithm->cancelRttMeasurement(start, state->snd_fin_seq + 1);
     }
     else {
-        // Else retransmit the last segment that the connection sent (the highest
-        // sequence numbers, at most one MSS). The send queue holds data only, so its
-        // start, not snd_una, limits the segment: an unacknowledged SYN is not in it.
+        // Else retransmit the last segment that the connection sent, from the start of its
+        // transmission, as Linux tcp_send_loss_probe() retransmits the last skb (at most
+        // one effective MSS of it, the segment size beside the options). The last snd_mss
+        // bytes began 12 bytes before a full-size last segment with the timestamp option,
+        // and sendSegment() cut the probe at the end of the segment before it (BD-77). The
+        // send queue holds data only, so its start, not snd_una, limits the segment: an
+        // unacknowledged SYN is not in it, and a cumulative ACK in the middle of the last
+        // segment leaves its rest.
         uint32_t bufStart = sendQueue->getBufferStartSeq();
         if (seqGE(bufStart, state->snd_max))
             return false; // no data to retransmit
-        len = std::min(state->snd_mss, state->snd_max - bufStart);
-        start = state->snd_max - len;
+        start = bufStart;
+        const auto& starts = rexmitQueue->xmitSegmentStarts;
+        auto next = starts.lower_bound(state->snd_max);
+        if (next != starts.begin() && seqGreater(*std::prev(next), start))
+            start = *std::prev(next);
+        uint32_t effectiveMss = state->snd_effmss > 0 ? state->snd_effmss : state->snd_mss;
+        if (state->snd_max - start > effectiveMss)
+            start = state->snd_max - effectiveMss;
+        len = state->snd_max - start;
     }
 
     // RFC 3168: no ECT on retransmissions (see retransmitOneSegment())
@@ -2884,6 +2969,27 @@ uint32_t TcpConnection::calculateEffectiveMss()
     return state->snd_mss - (state->ts_enabled ? 10 + 2 : 0);
 }
 
+uint32_t TcpConnection::calculateCurrentMss() const
+{
+    // RFC 1122 section 4.2.2.6: the effective send MSS takes the size of the TCP header
+    // off, "larger if TCP options are to be sent". The SACK blocks are on each segment
+    // while out-of-order data stays (hasSacksToSend()), and writeHeaderOptions() then
+    // writes the timestamp option without padding and the SACK option behind it. A block
+    // that is not in sacks_array yet counts as one block.
+    if (!hasSacksToSend() || !receiveQueue->hasOutOfOrderData())
+        return state->snd_effmss;
+    int numBlocks = 0;
+    for (const auto& sack : state->sacks_array)
+        if (!sack.empty() && seqGreater(sack.getEnd(), state->rcv_nxt))
+            numBlocks++;
+    int usedLength = state->ts_enabled ? 10 : 0;
+    int maxBlocks = (TCP_OPTIONS_MAX_SIZE.get<B>() - usedLength - TCP_OPTION_HEAD_SIZE.get<B>()) / TCP_OPTION_SACK_ENTRY_SIZE.get<B>();
+    numBlocks = std::min(std::max(numBlocks, 1), maxBlocks);
+    int optionsLength = usedLength + TCP_OPTION_HEAD_SIZE.get<B>() + numBlocks * TCP_OPTION_SACK_ENTRY_SIZE.get<B>();
+    optionsLength = (optionsLength + 3) / 4 * 4; // the header ends on a 32-bit boundary
+    return state->snd_mss - optionsLength;
+}
+
 void TcpConnection::resolveAddressFamilyMss()
 {
     // mss = -1, as Linux derives the MSS from the MTU of the route (tcp_mss_clamp()):
@@ -3165,6 +3271,18 @@ static void appendFastOpenOption(const Ptr<TcpHeader>& tcpHeader, const std::vec
     }
 }
 
+bool TcpConnection::hasSacksToSend() const
+{
+    // The SACK blocks go on each segment while the receive queue holds out-of-order
+    // data, data segments too, and not only on the ACK that an out-of-order segment
+    // triggers (snd_sack, snd_dsack): RFC 2018 section 4, "If sent at all, SACK options
+    // SHOULD be included in all ACKs which do not ACK the highest sequence number in the
+    // data receiver's queue", repeated so that each block is "reported in at least three
+    // successive SACK options". Linux tcp_established_options() writes rx_opt.num_sacks
+    // blocks on each segment until the out-of-order queue is empty (BD-53).
+    return state->sack_enabled && (state->snd_sack || state->snd_dsack || receiveQueue->hasOutOfOrderData());
+}
+
 TcpHeader TcpConnection::writeHeaderOptions(const Ptr<TcpHeader>& tcpHeader)
 {
     // SYN flag set and connetion in INIT or LISTEN state (or after synRexmit timeout)
@@ -3314,7 +3432,7 @@ TcpHeader TcpConnection::writeHeaderOptions(const Ptr<TcpHeader>& tcpHeader)
         // the duration of the connection", also in CLOSING, LAST_ACK and TIME_WAIT
         // TS header option
         if (state->ts_enabled) { // Is TS enabled?
-            if (tcpMain->alignOptions && !(state->sack_enabled && (state->snd_sack || state->snd_dsack))) { // if SACK is enabled and SACKs need to be added, do not add NOPs to this segment
+            if (tcpMain->alignOptions && !hasSacksToSend()) { // if SACK is enabled and SACKs need to be added, do not add NOPs to this segment
                 // 2 padding bytes
                 tcpHeader->appendHeaderOption(new TcpOptionNop()); // NOP
                 tcpHeader->appendHeaderOption(new TcpOptionNop()); // NOP
@@ -3349,7 +3467,7 @@ TcpHeader TcpConnection::writeHeaderOptions(const Ptr<TcpHeader>& tcpHeader)
         // receiver SHOULD send an ACK for every valid segment that arrives
         // containing new data, and each of these "duplicate" ACKs SHOULD bear a
         // SACK option."
-        if (state->sack_enabled && (state->snd_sack || state->snd_dsack)) {
+        if (hasSacksToSend()) {
             addSacks(tcpHeader);
         }
 
@@ -3780,6 +3898,77 @@ uint32_t TcpConnection::getFlightSize() const
 {
     uint32_t outstanding = state->snd_max - state->snd_una;
     return outstanding > state->limitedTransmitBytes ? outstanding - state->limitedTransmitBytes : 0;
+}
+
+void TcpConnection::updateMinRtt(simtime_t rtt)
+{
+    if (rtt <= SIMTIME_ZERO)
+        return;
+    // no window: the minimum of all samples of the connection, as INET 4.7
+    if (state->minRttWindow < SIMTIME_ZERO) {
+        if (state->minRtt == SIMTIME_ZERO || rtt < state->minRtt)
+            state->minRtt = rtt;
+        return;
+    }
+    // RFC 8985 section 6.2 step 1: "The sender SHOULD track a windowed min-filtered
+    // estimate of recent RTT measurements that can adapt when migrating to significantly
+    // longer paths rather than tracking a simple global minimum of all RTT measurements"
+    // (BD-88). The filter of Linux tcp_update_rtt_min(), minmax_running_min() of
+    // lib/win_minmax.c (Kathleen Nichols' algorithm): the best, second best and third best
+    // sample of the window, each from a later part of it.
+    simtime_t now = simTime();
+    simtime_t window = state->minRttWindow;
+    simtime_t *t = state->minRttFilterTime;
+    simtime_t *v = state->minRttFilterValue;
+    if (state->minRtt == SIMTIME_ZERO || rtt <= v[0] || now - t[2] > window) {
+        // a new minimum, or nothing left in the window: forget the earlier samples
+        t[0] = t[1] = t[2] = now;
+        v[0] = v[1] = v[2] = rtt;
+    }
+    else {
+        if (rtt <= v[1]) {
+            t[1] = t[2] = now;
+            v[1] = v[2] = rtt;
+        }
+        else if (rtt <= v[2]) {
+            t[2] = now;
+            v[2] = rtt;
+        }
+        simtime_t dt = now - t[0];
+        if (dt > window) {
+            // the best sample left the window: the second becomes the best, the third the second
+            t[0] = t[1]; v[0] = v[1];
+            t[1] = t[2]; v[1] = v[2];
+            t[2] = now; v[2] = rtt;
+            if (now - t[0] > window) {
+                t[0] = t[1]; v[0] = v[1];
+                t[1] = t[2]; v[1] = v[2];
+                t[2] = now; v[2] = rtt;
+            }
+        }
+        else if (t[1] == t[0] && dt > window / 4) {
+            // a quarter of the window without a new choice: a second choice from its second quarter
+            t[1] = t[2] = now;
+            v[1] = v[2] = rtt;
+        }
+        else if (t[2] == t[1] && dt > window / 2) {
+            // half of the window without a new choice: a third choice from its second half
+            t[2] = now;
+            v[2] = rtt;
+        }
+    }
+    state->minRtt = v[0];
+}
+
+void TcpConnection::resetDupAcksAfterAckOfNewData()
+{
+    if (state->duplicateAckOfNewData)
+        state->dupacks = 1; // the limitedTransmitBytes of step (3) of this ACK stay
+    else {
+        state->dupacks = 0;
+        state->limitedTransmitBytes = 0;
+    }
+    state->duplicateAckOfNewData = false;
 }
 
 void TcpConnection::emitSsthresh(uint32_t ssthresh)

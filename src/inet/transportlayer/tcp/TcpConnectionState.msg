@@ -180,6 +180,7 @@ struct TcpStateVariables
     int synRetries = 12;            // the retransmissions of a SYN or a SYN-ACK, after which the open fails (synRetries parameter)
     bool linuxZeroWindowProbe = false; // the zero-window probe of Linux, without data (zeroWindowProbe parameter)
     bool linuxDuplicateAckWindowRule = false; // only a larger or a zero window is a window update of an ACK at SND.UNA, as Linux (duplicateAckWindowRule parameter)
+    bool linuxBytesInFlight = false; // the bytes in flight that cwnd limits are counted as Linux tcp_packets_in_flight() does, not by the rules of RFC 5681 and RFC 6675 (bytesInFlightRule parameter)
     int synLinearTimeouts = 0;      // the retransmissions of a SYN after which its timeout does not double yet (synLinearTimeouts parameter)
     bool dropSynData = false;       // the data of a SYN that Fast Open does not accept is dropped (dropSynData parameter)
     bool resendSynAckForRepeatedSyn = false; // a SYN that arrives again in SYN_RCVD of a passive open gets the SYN-ACK again, as Linux, not a plain ACK (resendSynAckForRepeatedSyn parameter)
@@ -365,8 +366,12 @@ struct TcpStateVariables
     uint32_t accEcnSentDsackStart = 0; // AccECN: the start of that D-SACK block
     bool accEcnOptFailSend = false; // AccECN: the ACKs with the option seem to get lost (RFC 9768 section 3.2.3.2.2), so no more AccECN options
     uint64_t deliveredBytes = 0;   // cumulative newly-delivered (cumulatively acked + selectively acked) bytes
+    uint64_t markedLostBytes = 0;  // cumulative bytes that the loss detection marked lost, lost retransmissions too (RFC 9937 losses; Linux tp->lost)
     uint32_t lastRcvdTSecr = 0;    // most recent TSecr echoed back by the peer (Eifel input)
     simtime_t minRtt = 0;         // minimum RTT observed on the connection (0 = unset)
+    simtime_t minRttWindow = -1;  // the window of the filter of minRtt (rackMinRttWindow); -1: no window, the minimum of all samples
+    simtime_t minRttFilterTime[3];  // the windowed filter of minRtt (Linux win_minmax): the times of the best, second and third choice
+    simtime_t minRttFilterValue[3]; // and their samples
     int lossDetectionMode = 0;    // 0 = classic DupThresh (RFC 6675), 1 = RACK time-based
     simtime_t rackXmitTime = 0;   // send time of the most recently delivered (SACKed/ACKed) segment
     uint32_t rackEndSeq = 0;      // end sequence number of that segment
@@ -424,6 +429,9 @@ struct TcpStateVariables
     simtime_t handshakeSentTime = -1; // when our SYN (active) / SYN-ACK (passive) was last sent; seeds the RTT estimator from the handshake RTT on reaching ESTABLISHED (skipped per Karn if the handshake segment was retransmitted)
     simtime_t firstSynSentTime = -1; // when the first SYN was sent (Linux tp->retrans_stamp); a retransmitted SYN does not change it
     uint64_t prrDeliveredMark = 0; // snapshot of deliveredBytes at the start of the current segment (per-ACK delta = newly acked+sacked)
+    uint64_t prrMarkedLostMark = 0; // snapshot of markedLostBytes at the start of the current segment (per-ACK delta = newly lost)
+    bool newSackInSegment = false; // the segment in hand SACKs data that no SACK reported before: a duplicate acknowledgment of RFC 6675 section 2
+    bool duplicateAckOfNewData = false; // the ACK in hand moved SND.UNA and counts as a duplicate ACK of RFC 6675 section 5, so DupAcks is 1 after it
     bool sawAccEcnOpt = false; // AccECN: an AccECN option arrived on a segment other than a SYN (Linux saw_accecn_opt)
 
     // TCP Fast Open (RFC 7413)

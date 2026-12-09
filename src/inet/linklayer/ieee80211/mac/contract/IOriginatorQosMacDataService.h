@@ -38,6 +38,9 @@ class INET_API IOriginatorQosMacDataService : public IOriginatorMacDataService
     virtual void setFragmentationPermission(std::function<bool(Packet *)> permission) = 0;
     // Preview borrows the frame without extraction or sequence assignment.
     virtual Packet *peekEligibleFrame(queueing::IPacketQueue *queue) const = 0;
+    // Return a scratch aggregate of the selected queue head if its sources are eligible at start.
+    // The preview leaves the queue, sequence counters and lifetime state intact.
+    virtual std::unique_ptr<Packet> previewAggregate(queueing::IPacketQueue *queue, Packet *selected, simtime_t start) = 0;
     virtual SequenceNumberCyclic getNextSequenceNumber(MacAddress peer, Tid tid) const = 0;
     virtual bool hasAMsduAggregation() const = 0;
     // These QoS DATA methods separate reversible preparation from extraction and sequence assignment.
@@ -45,6 +48,18 @@ class INET_API IOriginatorQosMacDataService : public IOriginatorMacDataService
     virtual bool isPreparationValid(const PreparedQosData& preparation, simtime_t start) const = 0;
     // Success transfers the preview to the caller. Failure retains the preview and all queued sources.
     virtual Packet *commitPreparedFrame(PreparedQosData& preparation) = 0;
+};
+
+// Optional reversible preparation for a Basic DATA exchange with an airtime budget.
+class INET_API IBasicBlockAckDataPreparation
+{
+  public:
+    virtual ~IBasicBlockAckDataPreparation() = default;
+
+    // The budget constrains aggregation. The configured service still selects or refuses the DATA.
+    virtual std::unique_ptr<PreparedQosData> prepareFrame(queueing::IPacketQueue *queue, bool allowAggregation, const std::function<bool(b)>& fitsMpdu) = 0;
+    virtual std::unique_ptr<Packet> previewBasicFirstMpdu(Packet *packet) = 0;
+    virtual std::unique_ptr<std::vector<Packet *>> commitBasicFrames(PreparedQosData& preparation) = 0;
 };
 
 } // namespace ieee80211

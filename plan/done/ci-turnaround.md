@@ -1,7 +1,7 @@
 # The time from a push to green
 
-Status: approved by the user on 2026-11-30, with the merge queue (3.8) instead of a selection on
-`master`. Step 1 is pull request #1518.
+Status: **done** on 2026-12-07. The user approved the plan on 2026-11-30, with the merge queue (3.8) instead of a
+selection on `master`. All steps of section 4 landed, without step 15, which the user dropped.
 
 ## 1. The problem
 
@@ -676,7 +676,36 @@ Design (step 14A):
   `Build: Linux` by hand saves a snapshot, which the jobs on all images of the release take, and the
   tree of its image.
 
+Facts (2026-12-04, step 14B):
+
+- The job `Attribution runs` of `check-baseline-attribution.yml` checks out the head of the pull
+  request, because it runs the commits of the pull request. GitHub takes the workflow file of a
+  `pull_request` run from the merge of the pull request into `master`. Since step 14, the job uses
+  `./inet/.github/actions/packages`, that is the action of the head.
+- The base of #1401 was b610f9f94d (2026-11-30), and the action came to `master` on 2026-12-03. After a
+  reopen on 2026-12-04, the job failed with "Can't find 'action.yml'" (run 47377984084). Only a pull
+  request with a commit that changes a baseline gets to the action; the other ones need no run.
+- The other test workflows check out the merge ref, so their action and their tree are of one commit.
+- The action ran `$GITHUB_WORKSPACE/inet/_scripts/github/install-packages.sh`, so a second checkout of
+  only the action is not enough. The build scripts of the head (`build-omnetpp.sh`, `build-inet.sh`)
+  have no apt lines.
+- On 2026-12-04, 67 of the 100 open pull requests into `master` had no check for at least one required
+  context. Their last event came before the 6 opp kinds became required on 2026-12-02, and GitHub
+  starts the workflows of a pull request only for an event. This step does not change that: a rebase
+  of such a pull request when it is ready to land gives the event and the current actions.
+
+Design (step 14B):
+
+- The job checks out `.github/actions` and `_scripts/github` of the merge, the default ref of the
+  event, into the folder `ci` with `sparse-checkout`, only when it runs. It takes the action from
+  `./ci/.github/actions/packages`.
+- The action runs the script of its own tree through `$GITHUB_ACTION_PATH`. For the other jobs, the
+  action and the script are both in `inet`, so nothing changes for them.
+- The build scripts stay those of the head, because they build the tree of the head.
+
 ### 3.15 No second run of the same tree in the group (step 15)
+
+The user dropped this step on 2026-12-07. The reason is in the entry of step 15 in section 4.
 
 Facts (2026-12-03, from the jobs of #1569 and the ruleset of `master`):
 
@@ -1057,24 +1086,45 @@ Facts (2026-12-04, from the 8 maps of the group of #1579 and from inet-gpl 363e9
   test with its own program also the exit code 0, because a crash also writes no profile.
 - No code of INET runs in these tests, so no change of INET can change their result. Only a change of
   the script, of inet-gpl or of the wrapper can.
+- opp_test reads one word from the output of a test program (`python/omnetpp/test.py` of omnetpp): a
+  line `#SKIPPED` or `#SKIPPED: <reason>` makes the result SKIPPED. opp_test looks for no other word, so
+  other lines are only output. `inet_run_packetdrill` already prints `#SKIPPED` for the skips of
+  `scripts.yaml`.
+- The result words of opp_test are PASS, FAIL, ERROR, EXPECTEDFAIL and SKIPPED. Those of opp_repl are
+  PASS, FAIL, ERROR, SKIP and CANCEL, and its expected results are PASS, FAIL and ERROR. No word says
+  that a run started no simulation.
+- POSIX 1003.3 (the word list of DejaGnu) and LLVM lit have the result UNSUPPORTED: the test needs a
+  feature that the system under test does not have, so the test did not run.
+- The protocol job takes the head of the default branch of inet-gpl (`protocol-tests.yml`).
 
-Design:
+Design (2026-12-04, after the review of the user: a generic word of the test program, not an output
+line in `inet.opp`):
 
-- INET: the protocol kind in `inet.opp` names the output line of a test program that started no
-  simulation: `PACKETDRILL <id>: FAIL (INET_UNSUPPORTED_CONFIG: ...)`.
-- opp_repl: the record of a run with its own program whose output has that line says that the run
-  started no simulation. Such a run ends normally without a profile, so rule 4.3 does not select it.
-  Rule N6 does not select it for a changed NED file either, because the run reads no NED file. Its own
-  files still select it (a changed `.test` file, rule E6), and so do the CI files (H6) and a change of
-  the environment.
-- The 3 tests stay `expected-result: FAIL`, because their feature is not in INET. They do not become
-  SKIP.
-- If inet-gpl changes the verdict line, the line does not match, and rule 4.3 selects the 3 runs again,
-  as now.
-- Order: opp_repl first, because the INET part has no effect without it. The INET commit can go into
-  the pull request of step 20: each group runs all tests, so one pull request saves one group.
+- A test program that decides the result of its test without a simulation prints a line
+  `#UNSUPPORTED: <reason>`, in the form of `#SKIPPED`. The word is the same for all projects, so no
+  project file names an output line of a test program.
+- opp_test does not know the word, so the result does not change. The 3 tests stay
+  `expected-result: FAIL`, because their feature is not in INET. They do not become SKIP, as they
+  would with `#SKIPPED`.
+- opp_repl reads the word from the output of each opp test, not from a project file. The record of
+  such a run says that the run started no simulation. Such a run ends normally without a profile, so
+  rule 4.3 does not select it. Rule N6 does not select it for a changed NED file either, because the
+  run reads no NED file. Its own files still select it (a changed `.test` file, rule E6), and so do the
+  CI files (H6) and a change of the environment.
+- A run with the word and a profile started a simulation, so the word is wrong. Then opp_repl ignores
+  the word, and the usual rules apply.
+- inet-gpl: `inet_run_packetdrill` prints the line for the verdict `INET_UNSUPPORTED_CONFIG`, before its
+  line `PACKETDRILL <id>: FAIL (...)`.
+- INET: no change.
+- Not chosen: a pattern of the output line in `inet.opp` (the first design), because then INET must
+  know the output format of inet-gpl. Not chosen: a general word for a normal end, for example DONE.
+  A program can print it after its simulation crashed, and then the map has a run without records
+  that no change of code selects.
+- If inet-gpl no longer prints the word, rule 4.3 selects the 3 runs again, as now.
+- Order: each part alone changes nothing. opp_repl first, then inet-gpl. Neither part needs a pull
+  request of INET.
 - The change applies with the first protocol map of a group after both parts, because a group installs
-  the head of the opp_repl branch `github_ci`.
+  the head of the opp_repl branch `github_ci` and the head of inet-gpl.
 - Expected: a pull request whose change selects no other protocol test has no protocol test job (2.5
   runner minutes). A pull request that selects no test of any kind is green after its environment
   jobs, about 2.5 min sooner.
@@ -1103,6 +1153,149 @@ Design:
   the length of a group, about 10 to 11 min instead of 13.
 - Not in this step: the unit job (8 min), which one test sets (`tests/unit/ConvolutionalCoder_1.test`, step 3 of
   `plan/pending/test-run-outliers.md`); more splits wait for the runners of fw (step 19).
+
+### 3.25 The map runs of a group on the runners of GitHub (step 25)
+
+Facts (2026-12-07, from the 14 full groups that passed on the runners of GitHub and the 3 that passed on fw, with
+the scripts in `/var/tmp/claude-mq-test/fw/`):
+
+- The groups on fw are slower. On GitHub, a full group took 21.9 min (median, 16.8 to 26.9), its longest job 13.7
+  min. On fw, the groups of #1585, #1596 and #1597 took 40.1, 54.7 and 37.2 min, while their longest job took only
+  5.3, 4.5 and 5.2 min. A job is 2 to 4 times faster on fw, but the last job waited 32 to 49 min for a runner.
+- fw has 4 large runners (`fw-1` to `fw-4`) and 2 small ones (`fw-s1` and `fw-s2`). Each runs one job at a time, with
+  about 20 s between two jobs. The large runners have both labels, so they also take the jobs with the label `fw`.
+- A full group has 32 test jobs and 6 jobs `Test map` on the large runners. In the group of #1597, they took 92 min,
+  and 44 of these min were not test time (about 1.4 min in each test job). The time of the jobs, with the 20 s for
+  each, divided by the number of free large runners, gives 38.1, 53.3 and 36.9 min for the three groups.
+- The environment jobs of the two map workflows wait for the required checks of the group (3.20) with the label `fw`.
+  In the three groups, they blocked 1, 2 and 1 of the 4 large runners for the whole time of the group. So the wait of
+  step 20, which frees runners of GitHub, takes large runners on fw. This is a defect of step 20.
+- After a landing, the `Records` jobs of the two workflows hold the large runners for about 30 to 40 min, also when the
+  next group starts.
+
+Design:
+
+- Each job of `statistical-test-map.yml` and `chart-test-map.yml` runs on `ubuntu-latest`, also for a group. The queue
+  does not wait for these workflows.
+- The wait for the required checks stays: it keeps the 6 `Records` jobs from the runners of GitHub until the required
+  jobs of the group have ended, and a group that fails records nothing.
+- Expected: the 4 large runners are free for the required jobs of a group, so a full group on fw takes about 28 min.
+  The two waiting jobs hold 2 of the 20 runners of GitHub during a group.
+
+### 3.26 Both pools for a group (step 26)
+
+Facts (2026-12-07):
+
+- A job gets only a runner that has all labels of its `runs-on`. The docs of GitHub describe no form such as "fw, or
+  else a runner of GitHub", and a job without a free runner waits. So GitHub cannot choose the pool on demand.
+- `runs-on` can use the outputs of an earlier job (the context `needs`), so the environment job of a kind can choose the
+  pool of its test jobs.
+- The jobs of the groups and of the pull requests share the 20 runners of GitHub, without a priority for the groups. In
+  12 of the 15 full groups on GitHub since 2026-12-03, half of the first jobs waited 0.5 min or less; in the other 3,
+  the median wait of the first jobs was 1.3 to 3.9 min. The long waits (7 to 15 min) came mostly from the group itself,
+  which starts more than 40 jobs. But 3.19 has a day on which pull requests held the runners for hours.
+- Estimates for a full group, from the measured times of the 32 test jobs (216 min on GitHub and 89 min on fw), with the
+  4 large runners free (step 25):
+
+  | Pool | 20 runners of GitHub free | 8 free | 20 free after a wait of 10 min |
+  | --- | --- | --- | --- |
+  | GitHub only | 15.9 min | 30.8 min | 25.9 min |
+  | fw only, the splits as now | 27.4 min | 27.4 min | 27.4 min |
+  | both, with the chart, statistical and protocol tests on fw | 14.4 min | 16.2 min | 23.1 min |
+
+- Of the 1024 ways to divide the 10 kinds between the pools, this one has the best mean over 7 cases of free runners and
+  waits. The chart and statistical tests have the longest jobs on GitHub (13.3 and 12.3 min), and they take 4.8 and 4.2
+  min on fw. The other kinds have 17 test jobs, which fit into the 20 runners.
+- With fewer and larger splits, all test jobs on fw take about 22 min instead of 27.4, because each job has 1.4 min of
+  setup.
+
+Design:
+
+- The variable `MERGE_QUEUE_RUNNER` gets the value `both`. `github` sends each job of a group to the runners of GitHub,
+  and `fw` to fw, as now, so that one variable moves the groups away from a pool that is down.
+- With `both`, the environment jobs and the aggregate jobs of a group run on fw, so that the choice of the pool does not
+  wait for a runner of GitHub. The chart, statistical and protocol tests run on fw, and also the packet, queueing and
+  validation tests: they take 1.1 to 1.9 min there, the estimate of a group is the same for both places, and so only 3
+  workflows need a choice.
+- With `both`, the environment job of the fingerprint, module and unit tests chooses the pool of its test jobs (14 jobs on
+  GitHub) with `_scripts/github/select-group-pool.sh`. The script counts the jobs of the repository that run on a runner
+  of GitHub or wait for one, without the jobs of the group itself. With 8 or more free runners of the 20, the test jobs of
+  the kind run on GitHub, else on fw. The jobs of the other repositories of the organization are not counted. When the
+  count fails, the test jobs run on fw. The job `Test map` of the kind takes the same pool.
+- The number of splits of a full group follows the pool: on fw the chart and the protocol tests get 3 splits instead of
+  6, the coverage fingerprint tests 4 instead of 8, the release fingerprint tests 1 instead of 2, and the module tests
+  1 instead of 3.
+- The choice occurs once, at the start of a group. A pull request that starts at the same time can still take runners,
+  and two kinds can choose different pools. The group works in each case; only its time changes.
+- All test jobs of a kind take the same pool, so the records of a test map come from one runner image. The maps that the
+  groups wrote on fw and on GitHub name the same compiler and the same Python packages (the module and protocol maps of
+  f3fad51f97 and 48207b7898), so a pull request can use the map of each pool. The names of the required checks do not
+  change.
+- Expected: a full group takes about 13 min with 14 or more free runners of GitHub, 16 min with 8, and about 22 min when
+  pull requests hold them and all tests run on fw.
+- Not chosen: a pool for each single job, with the 12 longest jobs on fw. It saves 1 to 3 min more, but it needs a runner
+  for each split, and the records of one map then come from two runner images. Also not chosen: a choice by the free
+  runners of fw, because the list of the runners needs an admin of the organization.
+
+### 3.27 Tests for a stacked pull request (step 27)
+
+A stacked pull request has the branch of another pull request as its base. Below, PR1 has the base `master`, and PR2
+has the base PR1.
+
+Facts (2026-12-07):
+
+- PR2 gets no tests. The `pull_request` trigger of the 9 test workflows and of `enforcement-tests.yml` has the filter
+  `branches: master`. This plan has no reason for the filter. 11 of the 127 open pull requests are stacked.
+- When PR1 lands, GitHub deletes its branch and changes the base of PR2 to `master`. This sends only the event `edited`.
+  The test workflows, `check-sealing.yml` and `check-baseline-attribution.yml` do not listen to it, so their required
+  checks stay at "waiting" until the next push. `check-pull-request.yml` listens to it: for #1536, it started 3 s after
+  the base change, and no other workflow started.
+- The queue lands PR1 with new hashes, and PR2 still has the old commits of PR1. When PR2 changes the same lines, it
+  conflicts with `master` (#1536 after #1535). `git cherry` finds the 8 old commits of #1535 in `master`, so a rebase of
+  #1536 drops them.
+- The selection needs no change. Its base is the first parent of the merge commit, which is the head of PR1 here. The map
+  commit must be an ancestor of that base, and the selection takes all changes since the map commit: PR1 and PR2.
+- The baseline checkout of opp_repl uses the merge base with `origin/master`, not the base of the pull request.
+
+The accepted behavior:
+
+| # | Event | What runs | Waits for | Why |
+| --- | --- | --- | --- | --- |
+| 1 | Push of PR1 | the incremental tests of PR1 | nothing | feedback to the author |
+| 2 | Push of PR2 | the incremental tests of PR1 and PR2 together | nothing | feedback to the author |
+| 3 | "Merge when ready" on PR1 | nothing | the required checks of PR1 | the queue does a rebase when `master` moved |
+| 4 | The queue tests PR1 | the full tests of `master` with PR1 | step 3, and the group before it | they decide the landing |
+| 5 | PR1 lands | no tests | the required checks of step 4 | `master` moves to the commit that step 4 tested |
+| 6a | The fingerprint and opp maps | the job `Test map`, from the records of step 4 | the tests of its kind in step 4 | later incremental runs select fewer tests |
+| 6b | The statistical and chart maps | the selected tests and a sample of 5 % | the required checks of step 4 | as 6a |
+| 7 | The base of PR2 becomes `master` | only the checks that compare PR2 with `master` | step 5 | the tests of step 2 still count for the same head |
+| 8 | PR2 conflicts with `master` | the incremental tests, after the rebase of the author | the author | PR1 landed with new hashes |
+| 9 | "Merge when ready" on PR2 | steps 4 to 6 for PR2 | step 7 or 8, and the group before it | as step 4 |
+
+Nothing waits for a map: until the map of the new `master` is ready, a pull request uses an older map and runs more tests.
+
+Design:
+
+- The 9 test workflows and `enforcement-tests.yml` lose the filter `branches: master` of their `pull_request` trigger.
+  GitHub reads the required checks of the head commit, so the results of step 2 count after the base change. The full
+  run of the group still decides the landing (TR-CI-FULL-RUN).
+- The checks that compare a pull request with its base keep the filter: `Mechanical audit`, `Baseline merge`,
+  `Source seal policy` and `Attribution runs`. A result against PR1 must not count for `master`: a person can also change
+  the base by hand, before PR1 lands. `check-sealing.yml` and `check-baseline-attribution.yml` get the event type
+  `edited`, as `check-pull-request.yml` has it.
+- GitHub also sends `edited` for a new title or description, and a job condition cannot filter these events, because a
+  skipped required job counts as passed (TR-REQ-REPORTS). So an edit runs the two checks again. They take about 20 s
+  each, but a change of a sealed path needs a new approval, and a commit that moves a baseline gets new attribution runs.
+- The test workflows do not get `edited`: an edit of the description would stop the running tests and start them again.
+- `build-linux.yml` keeps its filter: it is not a required check, and the test jobs build PR2.
+
+Limits:
+
+- GitHub takes the workflow files of a pull request from its merge with its base. So an open stacked pull request gets
+  tests only after the branch of its PR1 has this change.
+- A push to PR1 sends no event for PR2. The tests of PR2 use the new PR1 only after the next push of PR2.
+- A push of a whole stack starts one run for each pull request of the stack, and each run also selects the tests of the
+  pull requests below it. Step 27 measures the runner minutes.
 
 ## 4. Steps
 
@@ -1373,7 +1566,8 @@ the merge queue, then the merge queue in INET.
   f846407f3d and a296804807). The run of `Build: Linux` by hand after the landing (47122230840) saved
   the snapshot `apt-ubuntu26-20261129.15.1-5e549c054d11` (152 MB) in 37 s. Its job `omnetpp` installed
   from it without a download in 26 s, and saved the tree of the new runner image 20261129.15.1.
-- [ ] 15. No second run of the same tree in the group (3.15): a group passes a kind at once when the
+- 15. Dropped by the user on 2026-12-07.
+  No second run of the same tree in the group (3.15): a group passes a kind at once when the
   checks of the pull request ran all tests of the kind on the same tree and with the same environment,
   and its map comes from their records. The user chose it on 2026-12-03, after the checks and the
   group of #1569. It comes after step 16. Before the work: count the pull requests of the last two
@@ -1387,7 +1581,8 @@ the merge queue, then the merge queue in INET.
   a different opp_repl commit (23) or both (34); 142 results of older runs have no selection line in
   their logs. Checked on #1558: the same tree (357a4ea59a) and opp_repl (a42b288c6) in its checks and
   its group, and 4726 of 4726 fingerprint tests selected. The data is in
-  `/var/tmp/claude-coverage-build/p5/step15/` (outside git).
+  `/var/tmp/claude-coverage-build/p5/step15/` (outside git). Since step 26, a full group takes 15 to 22 min, so the
+  step would save less than in this count.
 - [x] 16. A probe for a change of the CI files (3.16): rule H6 by use, the probe in the checks of a
   pull request, the fields of the selection, the actions in the path lists, and the key of the omnetpp
   tree with the hash of its scripts. opp_repl 83c9db9, daece0e and 5185d46 (branch
@@ -1448,6 +1643,15 @@ the merge queue, then the merge queue in INET.
   time. The 6 chart splits ran 2265, 828, 1565, 44, 36 and 14 simulations, and the longest test
   phase took 10.5 min instead of about 30 min.
   Landed through the merge queue on 2026-12-03 as #1574 (ab3cd68914, 1e73f1c50f and 6ccb90b60f).
+- [x] 14B. The actions of the merge in the attribution runs (3.14): the job `Attribution runs` takes
+  the action `packages` from the merge of the pull request, not from its head. Proposed on 2026-12-04
+  after #1401 failed in this job; the user asked for it on 2026-12-04. Checked locally: in a workspace
+  with the head of #1401 before its rebase (060c68f25a) in `inet` and this tree in `ci`, the step
+  `key` of the action gives the same key as the action of `master`, also from `inet`; the YAML.
+  Landed through the merge queue on 2026-12-04 as #1591 (bf481eaf5f, 4c13790c1c and 4d21b5cb26). The
+  new checkout runs only for a pull request with a baseline change, and no such older pull request ran
+  the job yet. #1401 landed after a rebase onto `master` (8b271dbfbc), and #1473 after a reopen
+  (4bd1159048).
 - [x] 18. The chart map in 3 splits (3.18): the `Records` job of `chart-test-map.yml` runs in 3
   splits with opp_repl c1a3eac or newer, and a full run splits by the run times of a map. Proposed on
   2026-12-03 after the chart split of opp_repl 9cd0918; the user asked for it on 2026-12-03, after
@@ -1469,30 +1673,135 @@ the merge queue, then the merge queue in INET.
   ran 3 splits of 53, 27 and 65 min, and the map of 7cc0f0fb5c with its 4751 runs was ready 68 min
   after the start, instead of 95 to 168 min with one job. The first update in 3 splits (run
   47317148815, the group of #1571) ran all its work in split 0: 215 chart tests and 216 simulations in
-  52 min, while splits 1 and 2 had no test. The cause is open; the queue does not wait for this
-  workflow, so it delays no landing.
-- [ ] 19. The groups on the self-hosted runners of fw (3.19). The user chose it on 2026-12-03.
+  52 min, while splits 1 and 2 had no test.
+  Found on 2026-12-07: with the run times of a map, opp_repl puts the tests into as many splits as their part of the
+  total time needs (`get_split_used`). A pull request starts only these splits. The map workflows start all splits and do
+  not pass `--split-used`, so split 0 runs a small update alone: up to a third of the total time of the chart tests, and up
+  to half for the statistical tests. In the group of #1600, split 0 of the statistical map ran 248 tests in 19.5 min and
+  split 1 ran none, and the larger chart update used its 3 splits (23, 28 and 33 min). This makes only the map later: the
+  queue does not wait for these workflows. The user chose the repair on 2026-12-07: `--split-used` with the number of all
+  splits, in a separate pull request after this plan.
+- [x] 19. The groups on the self-hosted runners of fw (3.19). The user chose it on 2026-12-03.
   Checked locally: actionlint on all workflows, no job of the 14 workflows keeps a fixed runner,
   `check-pull-request.sh` and the 623 enforcement tests. A group on fw is not checked yet (3.19).
   The user said on 2026-12-04 that a colleague removes `MERGE_QUEUE_RUNNER` and checks the first group
   on fw at the weekend of 2026-12-05.
-- [ ] 20. The map runs of a group after its required checks (3.20). The user chose it on 2026-12-04,
+  Landed through the merge queue on 2026-12-04 as #1571 (097a194a5f and 50d7d3655e).
+  `MERGE_QUEUE_RUNNER` is `fw` since 2026-12-05 17:43 UTC. The first group on fw (#1585, 17:47 UTC)
+  failed: each job got a runner with its labels (`fw-1`, `fw-2`, `fw-4`, `fw-s1`), and the packet tests,
+  the enforcement tests and the checks of the group passed, but `CompoundQueue_2.test` and
+  `CompoundQueue_3.test` ended with exit code 127 of their post-run command `gawk`, which the image of
+  fw does not have (19A). Only 2 jobs with the label `fw-large` ran at a time, and the 10 fingerprint
+  and 6 protocol jobs got no runner in the 10 min before the group failed. The shared ccache was empty:
+  the queueing and the packet job each had 5 hits of 4903 calls.
+  Checked: the full groups of #1585 (2026-12-05 21:52 UTC), #1596 and #1597 passed on fw, but they took 37
+  to 55 min, and on GitHub 21.9 min (median). Steps 25 and 26 repair this. `MERGE_QUEUE_RUNNER` is `github`
+  again since 2026-12-07 09:36 UTC (the decision of the user), until step 26 lands.
+- [x] 19A. The jobs install gawk (3.19). Five tests run `gawk` in their post-run command: the queueing
+  tests `CompoundQueue_2` and `CompoundQueue_3` and the module tests `AarfRateControlGroupAddressed_1`,
+  `AarfRateControlPerReceiver_1` and `IPv4_dont_fragment_drop_reason`. The image of GitHub has it, the
+  image of fw does not, and the package list of the jobs (3.14) does not name it. The user chose on
+  2026-12-05 to add it to the list. The new list changes the key of the snapshot, so the jobs install
+  from the mirror until the nightly run of `Build: Linux` saves the snapshot.
+  Landed on 2026-12-05 as 87788a595f, and 10d678dd90 added ping and killall. The three groups that passed
+  on fw (step 19) have both commits, and their queueing and module tests passed.
+- [x] 20. The map runs of a group after its required checks (3.20). The user chose it on 2026-12-04,
   after the test of the merge queue with #1579. Proposed order: after steps 21, 22 and the opp_repl
   part of step 23, because step 21 makes the map runs short, and then their later start costs less.
-  The pull request also holds the INET commit of step 23 (3.23). If step 19 is checked
-  by then, its pull request also moves this plan to `plan/done` and changes the references to it in
-  `.github/` and `_scripts/github/` (the decision of the user on 2026-12-04).
-- [ ] 21. opp_repl: the random sample of a map update by time (3.21). The user chose it on 2026-12-04.
-- [ ] 22. opp_repl: the cheapest run for the static objects of rule R4 (3.22). The user chose it on
-  2026-12-04.
-- [ ] 23. The packetdrill runs that start no simulation (3.23): first opp_repl, then `inet.opp` in the
-  pull request of step 20. The user chose it on 2026-12-04.
-- [ ] 24. More splits of the protocol and module tests in a group (3.24): 6 protocol splits and 3 module splits in
+  If step 19 is checked by then, its pull request also moves this plan to `plan/done` and changes the
+  references to it in `.github/` and `_scripts/github/` (the decision of the user on 2026-12-04).
+  Step 19 is not checked yet, so the plan stays in `plan/pending`. The wait is the script
+  `_scripts/github/wait-for-required-checks.sh`. Found during the work: a required context can also be
+  a commit status (the push check posts the contexts as statuses on master), so the script also reads
+  the statuses; the job then needs `checks: read` and `statuses: read`. When the rules or the check runs
+  cannot be read (5 times in a row), the run does not wait, so it records as before. Checked locally:
+  actionlint on all workflows; the 623 enforcement tests; the script against a group that passed (4d21b5cb26, exit 0), a group
+  that was cancelled (5d35cdbb7f, exit 1 with the 4 failed aggregate checks), a commit of a trivial
+  push with statuses only (2ed2b76024, exit 0), a commit without checks (the timeout, exit 2), an
+  unknown commit and an unknown repository (no wait, exit 0); and the step of both workflows in a fresh
+  workspace for the first two commits (no output, and `run=skip`).
+  Landed through the merge queue on 2026-12-04 as #1592 (7625a01c2d and 48207b7898). Its own group
+  already had the wait: in both map runs, the step waited from 21:16 to 21:34 ("Each required check of
+  48207b7898 passed after 18 min of wait"), and the `Records` jobs started at 21:34:47 and 21:34:55,
+  after the landing at 21:34:38. So the token of the job reads the check runs. The group took 18.5 min
+  (21:16:04 to 21:34:38), with 58 jobs on the runners of GitHub (`MERGE_QUEUE_RUNNER` is still set): the
+  jobs waited 116.5 min in total and 8.4 min at most, and the critical path was `chart-tests (release,
+  0)`, which waited 6.6 min and ran 11.2 min. The 2 waiting environment jobs held 2 small runners.
+- [x] 21. opp_repl: the random sample of a map update by time (3.21). The user chose it on 2026-12-04.
+  Pushed to `main` and `github_ci` of opp_repl on 2026-12-04 as 71c89d9. A run without a time counts as
+  the median time of the runs. Checked: the opp_repl self tests (186), a new self test that fails with the
+  old code, and 300 seeds on the chart map of 20bfe3ae26 without a selected test: each sample is 17.9 min
+  of run time (about 123 charts), before 99.9 min (median) and 161.5 min at most. It applies after the
+  next full map of each kind (D9).
+  Checked after the full chart map of 2026-12-06: the chart update of #1599, which changed only CI files and this plan,
+  ran 144 chart tests and 50 simulations in 4.7 min on one runner (run 47808395198).
+- [x] 22. opp_repl: the cheapest run for the static objects of rule R4 (3.22). The user chose it on
+  2026-12-04. Pushed to `main` and `github_ci` of opp_repl on 2026-12-04 as 7f1a14f. The name stays
+  "shortest run", which now means the least time of its tests; a run without a time counts as the median
+  time. Checked: the self tests (187), a new self test that fails with the old code, and the chart map of
+  20bfe3ae26: R4 gives the run of 2 charts of `AutomaticMultipathConfigurationShowcase.anf` with 1 run and
+  2.3 s, before the 4 charts of `Pathloss.anf` with 1555 runs. It applies after the next full map (D9).
+  Checked in the same update as step 21: it ran the 2 charts of `AutomaticMultipathConfigurationShowcase.anf` and no
+  chart of `Pathloss.anf`.
+- [x] 23. The packetdrill runs that start no simulation (3.23): first opp_repl, then inet-gpl. The user
+  chose it on 2026-12-04, and on the same day chose the generic word `#UNSUPPORTED` of the test program
+  in place of an output line in `inet.opp`. Pushed on 2026-12-04: opp_repl 36c9cc4 (`main` and
+  `github_ci`) and inet-gpl 1381fb0 (`master`). The record field is `unsupported` (the reason), and the
+  map keeps it, so the rebuilt record of an update also ends normally. Check V5 compares the reason.
+  Checked: the self tests (189); `inet-one` and `opp_test` on the wrapper of
+  `tcp/linux/tcp_user_timeout_user-timeout-probe` with the changed inet-gpl: FAIL with exit code 2 as
+  before, and opp_repl reads the reason from `test.out` and gives a normal end. Checked in the first
+  protocol map of a group after both pushes, the group of #1592 (48207b7898, opp_repl 36c9cc4): no run of
+  the 1262 runs ended abnormally, and the 3 runs have the reason in `unsupported`, `normal_end` true and
+  exit code 2. The chart map of the same group was update 8 of the full map of 7cc0f0fb5c with opp_repl
+  cd8a1c0, so it still took the sample by runs (split 0 ran 52.5 min): steps 21 and 22 apply with the
+  next full map, which the scheduled run at 03:07 UTC writes because opp_repl changed.
+- [x] 24. More splits of the protocol and module tests in a group (3.24): 6 protocol splits and 3 module splits in
   the full run of a group. The user chose it on 2026-12-04, after the measurement of the group of #1589. Checked
   locally: the step `Select the tests` of both workflows for 6 cases (a group: 6 and 3 splits; a pull request without
   a relevant path, without a map, and with a map and a selection by count or by time, and a run by hand: 4 and 2
   splits, and `--split-count` of the selection); the loop of the job `Test map` over the records of 6 and 3 splits,
   and its error for a missing split; the YAML; the 623 enforcement tests.
+  Landed through the merge queue on 2026-12-04 as #1590 (227231091f, 135b19adc9 and f698208b4e). In its
+  group (16:42 to 16:52), the 6 protocol splits took 6.9 to 10.0 min and the 3 module splits 5.5 to 8.2
+  min, before the 13 and 11 min of the group of #1589. The fingerprint, chart and statistical tests
+  selected no test in this group, because #1590 changed no path of theirs.
+- [x] 25. The map runs of a group on the runners of GitHub (3.25). The user chose it on 2026-12-07, after the
+  measurement of the groups on fw. Checked locally: actionlint on all workflows; no job of the two map workflows has a
+  label of fw; the enforcement tests.
+  Landed through the merge queue on 2026-12-07 as #1598 (e1e91a87c0, a28041ed04 and 7fa7fc6235). In its own group, the
+  environment jobs and the `Records` jobs of both map workflows ran on runners of GitHub, and the `Records` jobs started
+  after the landing.
+- [x] 26. Both pools for a group (3.26). The user chose it on 2026-12-07. It needs step 25, and the variable
+  `MERGE_QUEUE_RUNNER` becomes `both` after the landing. Found during the work: the packet, queueing and validation tests
+  can stay on fw without a longer group, so only the fingerprint, module and unit workflows have the choice. Checked
+  locally: actionlint on all workflows; the steps that select the pool and the splits of the 5 workflows, taken from the
+  YAML, for a group with each value of the variable, for a pull request, a run by hand and a scheduled run; the script
+  with a fake `gh` for 1, 12, 14 and 15 used runners and for an error of the API, and against the live repository (6 s);
+  the enforcement tests.
+  Landed through the merge queue on 2026-12-07 as #1599 (6031c50b68, 24ce4938a6, 9e01d12076 and d9b2a60cd2), and
+  `MERGE_QUEUE_RUNNER` is `both` since 11:38 UTC. The first two full groups after that show both choices:
+  - #1536 (2639556544, 11:44 to 11:59): 14.8 min. Other jobs used 9, 2 and 1 of the 20 runners of GitHub when the module,
+    fingerprint and unit tests chose, so all three ran on GitHub, and none of their test jobs waited for a runner. The last
+    fingerprint and protocol tests, on GitHub and on fw, ended within 1 min.
+  - #1600 (95aebe9b7d, 12:03 to 12:25): 21.7 min. The module and unit tests ran on GitHub. Then the jobs of a pull request
+    took all runners of GitHub, and 14 more jobs waited for one, so the fingerprint tests ran on fw.
+
+  Both times agree with the estimates of 3.26 (13 to 16 min, and about 22 min). Before, a full group took 21.9 min on
+  GitHub (median of 14 groups), and 37 to 62 min on fw (4 groups).
+- [x] 27. Tests for a stacked pull request (3.27). The user chose the behavior on 2026-12-07. Checked locally: actionlint;
+  the enforcement tests; the selection on the merge commit of the stacked #1532 (0 of 160 unit tests, 9 of 1261 protocol
+  tests and 90 of 4726 fingerprint tests, with the new tests of the pull request below it); the baseline checkout on the
+  merge commit of the stacked #1537 (the pins of the whole stack).
+  Landed through the merge queue on 2026-12-07 as #1600 (a18cc0c6eb and 95aebe9b7d), 22 min after the queue step.
+  Checked on GitHub with a pair of small pull requests, #1601 (PR1) and #1602 (PR2):
+  - PR2 got the 9 test workflows and the enforcement tests 5 s after the push. They passed in 12 min. The change of a CI
+    script selected the probe of each kind; the chart tests selected 45 of 236, because their map was older than #1536.
+  - PR1 landed at 12:43:14 UTC, and the base of PR2 became `master` 2 s later. After 3 s more, the audit, sealing and
+    attribution checks of PR2 started, and no test started again. After 34 s, GitHub said that PR2 can merge, without a
+    push.
+  - At 12:44, `master` got a change next to the lines of PR1, and PR2 got a conflict, because it still had the old commit of
+    PR1. A rebase dropped this commit without a conflict (row 8 of the table).
 
 After each step: measure again the time to green of a small pull request and of `master`, and
 write the numbers here.
@@ -1959,6 +2268,17 @@ None of these commits changes a protocol, a model or a test.
   snapshot of each of two images in the other one; after the landing, a run of `Build: Linux` by hand
   and a group whose jobs on both images install from the snapshot.
 
+### Step 14B
+
+None of these commits changes a protocol, a model or a test.
+
+- **CT-14B-1** `plan: change: the facts and the design of step 14B`. Files:
+  `plan/pending/ci-turnaround.md`.
+- **CT-14B-2** `build: fix: the attribution runs take the action packages from the merge of the pull
+  request`. Purpose: a pull request whose base is older than the action passes the job. Files:
+  `.github/actions/packages/action.yml`, `check-baseline-attribution.yml`. Check: the step `key` in
+  both layouts; after the landing, the job on an older pull request with a baseline change.
+
 ### Step 18
 
 None of these commits changes a protocol, a model or a test.
@@ -1981,6 +2301,16 @@ None of these commits changes a protocol, a model or a test.
   jobs of the pull requests cannot hold back a landing (3.19). Files: the 14 workflows that a group
   starts. Check: actionlint, and the first group on fw after `MERGE_QUEUE_RUNNER` is removed.
 
+### Step 19A
+
+None of these commits changes a protocol, a model or a test.
+
+- **CT-19A-1** `plan: change: the first group on fw, and the facts of step 19A`. Files:
+  `plan/pending/ci-turnaround.md`.
+- **CT-19A-2** `build: fix: the jobs install gawk`. Purpose: the five tests that run `gawk` pass on a
+  runner image without it (19A). Files: `_scripts/github/install-packages.sh`. Check: the queueing and
+  module tests of the next group on fw.
+
 ### Step 20
 
 None of these commits changes a protocol, a model or a test.
@@ -1989,17 +2319,12 @@ None of these commits changes a protocol, a model or a test.
   `plan/pending/ci-turnaround.md`.
 - **CT-20-2** `build: change: the map runs of a group wait for its required checks`. Purpose: the
   required jobs of a group get the runners before the map runs (3.20). Files:
-  `statistical-test-map.yml`, `chart-test-map.yml`. Check: the wait in 4 cases (all required checks
+  `statistical-test-map.yml`, `chart-test-map.yml`, `_scripts/github/wait-for-required-checks.sh`. Check: the wait in 4 cases (all required checks
   passed, one failed, the timeout, an event other than `merge_group`); the YAML; the enforcement tests;
   after the landing, the start of the `Records` jobs in the first group.
-- **CT-23-1** (step 23) `build: change: a packetdrill run that starts no simulation is a normal run of
-  the test map`. Purpose: rule 4.3 no longer selects the 3 packetdrill tests that INET cannot run
-  (3.23). Files: `inet.opp`. Check: with the opp_repl of step 23, the record of each of the 3 runs
-  ends normally, and a selection for a change of `src/` without a protocol test gives 0 protocol tests;
-  after the landing, the protocol map of the first group has no run that ended abnormally.
 - **CT-20-3** `plan: change: the plan of the time from a push to green is done`, only if step 19 is
   checked. Files: `plan/pending/ci-turnaround.md` to `plan/done/ci-turnaround.md`, and the references
-  to it in `.github/` and `_scripts/github/`.
+  to it in `.github/` and `_scripts/github/`. It did not land with step 20; CT-END-2 and CT-END-3 replace it.
 
 ### Step 24
 
@@ -2011,3 +2336,54 @@ None of these commits changes a protocol, a model or a test.
   event; the records of 6 splits in the job `Test map`; the first group after the landing.
 - **CT-24-3** `build: change: the full module run of a group has 3 splits`. Purpose: the longest module job of a group
   is about 8 instead of 11 min. Files: `module-tests.yml`. Check: as for CT-24-2.
+
+### Step 25
+
+None of these commits changes a protocol, a model or a test.
+
+- **CT-25-1** `plan: change: the facts and the design of steps 25 and 26`. Files: `plan/pending/ci-turnaround.md`.
+- **CT-25-2** `build: change: the map runs of a group take the runners of GitHub`. Purpose: the large runners of fw are
+  free for the required jobs of a group (3.25). Files: `statistical-test-map.yml` and `chart-test-map.yml`. Check:
+  actionlint; the enforcement tests; after the landing, the runners of the map jobs in the first group.
+
+### Step 26
+
+None of these commits changes a protocol, a model or a test.
+
+- **CT-26-1** `build: change: the full chart and protocol runs of a group have 3 splits on fw`. Purpose: less setup on the
+  4 large runners of fw. Files: `chart-tests.yml` and `protocol-tests.yml`. Check: the splits for each event and each value
+  of the variable.
+- **CT-26-2** `build: add: a script that selects the runners of the test jobs of a group`. Purpose: one place for the
+  choice of the pool (3.26). Files: `_scripts/github/select-group-pool.sh`. Check: free and busy runners of GitHub, and an
+  error of the API.
+- **CT-26-3** `build: change: a group of the merge queue can use the runners of fw and of GitHub`. Purpose: a full group
+  takes about 13 to 16 min with free runners of GitHub, and about 22 min without them. Files: `fingerprint-tests.yml`,
+  `module-tests.yml` and `unit-tests.yml`. Check: actionlint; the outputs of the environment job for each pool; after the
+  landing, the first groups with `both`.
+
+### Step 27
+
+None of these commits changes a protocol, a model or a test.
+
+- **CT-27-1** `plan: change: the facts and the design of step 27`. Files: `plan/pending/ci-turnaround.md`.
+- **CT-27-2** `build: change: a stacked pull request gets the incremental tests`. Purpose: the author of a pull request on
+  top of another one sees the test results before the first one lands (3.27). Files: the 9 test workflows,
+  `enforcement-tests.yml`, and TR-CI-SELECTION in `doc/project/rule/testing.md`. Check: actionlint; the enforcement
+  tests; `check-required-contexts.sh`; the selection for an open stacked pull request.
+- **CT-27-3** `build: change: the sealing and attribution checks start when the base becomes master`. Purpose: a stacked
+  pull request can enter the queue after the first one landed, without a push. Files: `check-sealing.yml`,
+  `check-baseline-attribution.yml`, and TR-REQ-REPORTS in `doc/project/rule/testing.md`. Check: as for CT-27-2.
+
+### The end of the plan
+
+None of these commits changes a protocol, a model or a test.
+
+- **CT-END-1** `plan: change: step 15 is dropped, and the open points of steps 18, 21 and 22`. Files:
+  `plan/pending/ci-turnaround.md`.
+- **CT-END-2** `plan: location: move the plan of the time from a push to green to done`. Files:
+  `plan/pending/ci-turnaround.md` to `plan/done/ci-turnaround.md`.
+- **CT-END-3** `build: comment: the references to the CI turnaround plan name its new place`. Purpose: the comments of the
+  workflows, actions and scripts name an existing file. Check: each changed line is a comment or the description
+  of an action, and only the path in it changes; actionlint; `bash -n` on the scripts. The hash of two scripts is a part of
+  the key of the omnetpp tree (3.16), so each job builds omnetpp (about 1.5 min more) until a run of `Build: Linux` on
+  `master` saves the new tree. After the landing, a run by hand saves it.

@@ -23,11 +23,26 @@ class INET_API Rfc6675Recovery : public ITcpRecovery
     TcpClassicAlgorithmBaseStateVariables *state = nullptr;
     TcpConnection *conn = nullptr;
 
+    // RACK marked a loss while it processed the SACK option of the ACK in hand, so that
+    // startRecoveryOnLoss() or receivedDuplicateAck() starts the recovery in that ACK
+    bool rackLossMarkedByAck = false;
+    // a loss was marked since the last step (C): the reordering timer sends for it (BD-86)
+    bool lossMarkedSinceStepC = false;
+
+    // a segment that only the cumulative ACK in hand acknowledges advanced the reference
+    // of RACK (Linux tp->rack.advanced), so the detection runs again after SND.UNA moved
+    bool rackAdvancedByCumulativeAck = false;
+
     virtual void stepA();
     virtual void stepB();
     virtual void stepC();
 
-    virtual void step4();
+    virtual void step4(bool sndUnaAdvanced = false, bool retransmitSndUna = true);
+    /** A new recovery at the ACK that ended one by step (A), for a loss in the next window (BD-82). */
+    virtual bool startRecoveryAfterRecoveryEnded();
+
+    /** Steps (3.1) to (3.3) of RFC 6675 section 5: Limited Transmit by the pipe. */
+    virtual void limitedTransmitByPipe();
 
   public:
     Rfc6675Recovery(TcpStateVariables *state, TcpConnection *conn) : state(check_and_cast<TcpClassicAlgorithmBaseStateVariables *>(state)), conn(conn) { }
@@ -63,6 +78,20 @@ class INET_API Rfc6675Recovery : public ITcpRecovery
     virtual uint32_t rackDetectAndMarkLost(bool fromReoTimer = false);
 
     /**
+     * RFC 8985 section 6.2 step 2 for the segments in [fromSeq, toSeq) that the
+     * cumulative ACK acknowledges and that no SACK acknowledged before (Linux
+     * tcp_clean_rtx_queue() -> tcp_rack_advance()). Called while the scoreboard of the
+     * range is intact.
+     */
+    virtual void rackAdvanceOnCumulativeAck(uint32_t fromSeq, uint32_t toSeq);
+
+    /**
+     * RFC 8985 section 6.2 step 5 after SND.UNA moved, when the cumulative ACK advanced
+     * the reference of RACK (Linux tcp_fastretrans_alert() -> tcp_rack_mark_lost()).
+     */
+    virtual void rackDetectAfterCumulativeAck();
+
+    /**
      * Linux tcp_check_sack_reordering(): reordering is proven when data at lowSeq
      * was delivered while a higher sequence number (the SACK fack) had already been
      * SACKed. Grows the learned reordering degree, bounded by maxReordering.
@@ -89,10 +118,12 @@ class INET_API Rfc6675Recovery : public ITcpRecovery
     virtual void processFrtoEpisode();
     //@}
 
-    /** @name Proportional Rate Reduction (RFC 6937), Linux tcp_cwnd_reduction() */
+    /** @name Proportional Rate Reduction (RFC 9937, which obsoletes RFC 6937), Linux tcp_cwnd_reduction() */
     //@{
     /** Newly acked+sacked bytes carried by the ACK currently being processed. */
     virtual uint32_t prrNewlyDelivered() const;
+    /** Bytes that the loss detection marked lost at the ACK currently being processed. */
+    virtual uint32_t prrNewlyLost() const;
     /** Per-ACK cwnd sizing: snd_cwnd = pipe + sndcnt. */
     virtual void prrCwndReduction(int newlyAckedSacked, int newlyLost, bool sndUnaAdvanced);
     /** Recovery exit: snd_cwnd = ssthresh. */
@@ -101,6 +132,9 @@ class INET_API Rfc6675Recovery : public ITcpRecovery
 
     virtual void onRexmitTimeout() override;
     virtual void reoTimeout() override;
+    virtual bool startRecoveryOnLoss() override;
+
+    virtual void receivedAckForUnackedDataOutsideRecovery() override;
     virtual void segmentsAcked(uint32_t fromSeq, uint32_t toSeq) override;
     virtual void dataSent(uint32_t fromSeq) override;
     virtual void segmentRetransmitted(uint32_t fromSeq, uint32_t toSeq) override;
@@ -112,6 +146,13 @@ class INET_API Rfc6675Recovery : public ITcpRecovery
      * the TCP sender and the TCP receiver."
      */
     virtual void setPipe();
+
+    /**
+     * The value that setPipe() gives the "pipe" variable, without setting it and
+     * without its signal: the count of the bytes in flight of a SACK recovery for
+     * bytesInFlightRule "rfc".
+     */
+    virtual uint32_t computePipe();
 
     /**
      * For SACK TCP. RFC 6675, page 6: "This routine uses the scoreboard data

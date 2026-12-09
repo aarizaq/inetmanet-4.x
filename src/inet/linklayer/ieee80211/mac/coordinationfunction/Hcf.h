@@ -54,9 +54,29 @@ class Ieee80211Mib;
 class INET_API Hcf : public ICoordinationFunction, public IFrameSequenceHandler::ICallback, public IChannelAccess::ICallback, public ITx::ICallback, public IProcedureCallback, public IBlockAckAgreementHandlerCallback, public ModeSetListener
 {
   private:
+    struct DataExchangeTiming {
+        simtime_t ackAirtime;
+        simtime_t completeDuration;
+    };
+
+    struct ExchangeTiming {
+        simtime_t completeDuration;
+        simtime_t protectedPpduEndOffset;
+    };
+
     BlockAckVariant blockAckVariant = BlockAckVariant::BASIC;
+    simtime_t zeroLimitBasicBlockAckAirtimeBound;
     simtime_t zeroLimitFragmentRoundTripTime;
+    simtime_t computeReservedBlockAckExchangeDuration(Packet *packet, const Ptr<const Ieee80211BlockAckReq>& header,
+            simtime_t ppduDuration, const TxopProcedure *txop);
     bool validateBlockAckRequest(Packet *packet, const Ptr<const Ieee80211BlockAckReq>& bar) const;
+    DataExchangeTiming estimateDataExchange(Packet *packet, const Ptr<const Ieee80211DataOrMgmtHeader>& header,
+            simtime_t ppduDuration, std::optional<simtime_t> responseAirtimeBound, simtime_t responseRoundTripTime);
+    simtime_t estimateCtsAirtime(Packet *packet, const Ptr<const Ieee80211RtsFrame>& header,
+            std::optional<simtime_t> responseAirtimeBound);
+    ExchangeTiming computeProtectedExchangeTiming(simtime_t rtsDuration, simtime_t ctsDuration, simtime_t ctsRoundTripTime,
+            simtime_t dataDuration, simtime_t dataExchangeDuration) const;
+    simtime_t getMultipleProtectionResponseRoundTripTimeBound() const;
 
   public:
     static simsignal_t edcaCollisionDetectedSignal;
@@ -72,6 +92,11 @@ class INET_API Hcf : public ICoordinationFunction, public IFrameSequenceHandler:
     cMessage *inactivityTimer = nullptr;
     cMessage *dataLifetimeTimer = nullptr;
     cMessage *addbaResponseTimer = nullptr;
+    cMessage *blockAckReqTimer = nullptr;
+    cMessage *basicBlockAckIdleTimer = nullptr;
+    simtime_t basicBlockAckIdleGrace;
+    std::map<std::pair<MacAddress, Tid>, simtime_t> basicBlockAckIdleDeadlines;
+    int64_t basicBlockAckReqRetryLimit = 0;
     struct OwnedAction {
         MacAddress peer;
         Tid tid = -1;
@@ -145,23 +170,50 @@ class INET_API Hcf : public ICoordinationFunction, public IFrameSequenceHandler:
     virtual void sendUp(const std::vector<Packet *>& completeFrames);
     FrameSequenceContext *buildContext(AccessCategory ac);
     static simtime_t encodeDuration(simtime_t duration, bool holder);
+    static simtime_t computeEncodedReservationEnd(simtime_t ppduEnd, simtime_t requiredEnd, bool holder);
     simtime_t computeImmediateResponseDuration(Packet *packet, const Ptr<const Ieee80211DataOrMgmtHeader>& header);
+    bool usesMultipleProtectionResponseBounds(const TxopProcedure *txop, const Ptr<const Ieee80211DataOrMgmtHeader>& header) const;
     simtime_t computeBlockAckExchangeDuration(Packet *packet, const Ptr<const Ieee80211BlockAckReq>& header, simtime_t ppduDuration);
     DataPreparationResult prepareDataTransmission(FrameSequenceContext *context);
     bool validatePreparedData(const PreparedDataTransmission& prepared, simtime_t start) const;
-    simtime_t computePreparedDataCost(const PreparedDataTransmission& prepared, bool protect) const;
+    ExchangeTiming computePreparedDataTiming(const PreparedDataTransmission& prepared, const TxopProcedure *txop, bool protect) const;
     bool canAdmitPreparedData(const FrameSequenceContext *context, const PreparedDataTransmission& prepared,
-            simtime_t ifs, bool protect) const;
+            simtime_t ifs, bool protect, bool completingOpeningRts = false) const;
     bool isInitialDataException(const FrameSequenceContext *context, const PreparedDataTransmission& prepared) const;
     simtime_t forecastSingleProtectionSuccessor(Packet *packet, const Ptr<const Ieee80211DataOrMgmtHeader>& header,
             TxopProcedure *txop, InProgressFrames *frames, simtime_t completionTime);
-    std::pair<simtime_t, simtime_t> estimateSingleProtectionExchange(Packet *candidate, TxopProcedure *txop,
+    struct PendingExchangeTiming {
+        simtime_t firstPpduDuration;
+        simtime_t firstFrameExchangeDuration;
+        simtime_t completeDuration;
+        simtime_t protectedPpduEndOffset;
+    };
+    PendingExchangeTiming estimatePendingExchange(std::unique_ptr<Packet> forecast, TxopProcedure *txop,
             OriginatorBlockAckAgreement *agreement);
+    simtime_t forecastMultipleProtectionSuccessor(const FrameSequenceContext *context, Packet *current,
+            simtime_t ppduEnd, simtime_t protectedPpduEnd, simtime_t completionTime);
+    simtime_t computePositiveProtectionDuration(const FrameSequenceContext *context, Packet *current,
+            simtime_t start, simtime_t ppdu, simtime_t cost, simtime_t protectedPpduEndOffset, bool completingOpeningRts);
+    simtime_t reserveBasicDataContinuation(const FrameSequenceContext *context, Packet *candidate,
+            const MacAddress& peer, Tid tid, simtime_t budget, simtime_t start, Packet *precedingData);
+    void commitPostBarData(const FrameSequenceContext *context, const Ptr<const Ieee80211BasicBlockAck>& response);
+    simtime_t computeBasicOpeningDataBudget(const FrameSequenceContext *context, const Ptr<const Ieee80211DataHeader>& data);
+    std::unique_ptr<PreparedQosData> prepareBasicSizedData(queueing::IPacketQueue *queue, bool allowAggregation,
+            const Ptr<const Ieee80211DataHeader>& header, const std::function<bool(b)>& fits,
+            const std::function<bool(Packet *)>& eligible);
+    void prepareBasicOpeningData(const FrameSequenceContext *context);
+    Packet *commitBasicOpeningData(const FrameSequenceContext *context, bool receivedCts);
+    simtime_t leaveBasicFeedbackAirtime(const FrameSequenceContext *context, Packet *candidate,
+            simtime_t budget, simtime_t minimumDataAirtime, simtime_t completion, Packet *precedingData);
     static simtime_t computeMultipleProtectionDuration(simtime_t limit, simtime_t remaining,
             simtime_t reservation, simtime_t ppduDuration, simtime_t exchangeDuration, bool reservationEstablished);
-    simtime_t estimateZeroLimitExchange(Packet *packet, const Ptr<const Ieee80211MacHeader>& header,
+    ExchangeTiming estimateCurrentExchange(Packet *packet, const Ptr<const Ieee80211MacHeader>& header,
             TxopProcedure *txop, simtime_t ppduDuration);
     simtime_t forecastZeroLimitFragments(const Packet *packet, simtime_t completionTime, simtime_t budget, bool wholeBurst);
+    simtime_t forecastBasicFragments(const FrameSequenceContext *context, Packet *packet, simtime_t completionTime,
+            simtime_t budget, std::vector<Packet *> *continuations = nullptr);
+    simtime_t forecastZeroLimitBasicBar(const FrameSequenceContext *context, Packet *data, simtime_t dataEnd,
+            simtime_t budget, const std::vector<Packet *>& precedingData = {});
     virtual bool hasFrameToTransmit();
     virtual bool hasFrameToTransmit(AccessCategory ac);
     bool hasEligibleFrameToTransmit(AccessCategory ac) const;
@@ -176,9 +228,13 @@ class INET_API Hcf : public ICoordinationFunction, public IFrameSequenceHandler:
     bool hasObsoleteActionInFlight(MacAddress peer, Tid tid, bool originator) const;
     void updateAgreementProcedures();
     void advanceOriginatorWindows();
+    void prunePendingBasicBarRetries();
     void completeTransfers();
+    void scheduleBasicBlockAckIdleTimer();
     void updateContention();
     void scheduleAddbaResponseTimer();
+    void scheduleBlockAckReqTimer();
+    bool canSendBasicFragmentBeforeFeedback(Edcaf *edcaf, Packet *candidate, simtime_t completion, simtime_t expiry);
     void actionTerminated(Packet *packet, bool acknowledged);
     void invalidateActions(MacAddress peer, Tid tid, bool originator);
     void retireAgreement(MacAddress peer, Tid tid, bool originator, bool associationReset = false);

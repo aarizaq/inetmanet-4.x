@@ -39,13 +39,17 @@ added it as BD-63 ("I approve R21"), so the list has 64 entries. On 2026-12-01 t
 maintainer added them as BD-64 to BD-69 ("yes, we should do them"), so the list has 70 entries. On 2026-12-02 the
 preparation of change R28 found two changes of ssthresh with no sample, and the maintainer added them as BD-70 ("yes,
 I approve"), so the list has 71 entries. On 2026-12-03 the analysis of change F2 of
-[baseline-catch-up-defect-repairs-follow-up.md](baseline-catch-up-defect-repairs-follow-up.md) found four more, and the
+[baseline-catch-up-defect-repairs-follow-up.md](../done/baseline-catch-up-defect-repairs-follow-up.md) found four more, and the
 maintainer added them as BD-71 to BD-74 ("I approve F2"), so the list has 75 entries. On 2026-12-03 the preview of
 change F6 found a gap of RACK at the cumulative ACK, and the maintainer added it as BD-75 ("yes I approve"), so the list
 has 76 entries. On 2026-12-03 the preview of change F7 found two faults of the tail loss probe and of Karn's rule, and
 the maintainer added them as BD-76 and BD-77 ("I approve all"), so the list has 78 entries. On 2026-12-04, at gate B of
 F5, F6 and F7, the stall that F6 shows in `examples/inet/bulktransfer` gave two more faults, and the maintainer kept F6
 back until the faults that it shows are repaired with it ("yes"), so BD-78 and BD-79 join and the list has 80 entries.
+On 2026-12-05, at gate A of F6 with BD-78 and BD-75, the maintainer added four faults that its preview found, BD-80 to
+BD-83 ("I approve with all recommended answers"), so the list has 84 entries.
+From 2026-12-06 to 2026-12-08 the changes F8 and F9 of that plan found ten more, and the maintainer added them as BD-84
+to BD-93, so the list has 94 entries. That plan closed on 2026-12-08; of its entries only BD-55 is open.
 The list itself is a file of
 the job copy of the catch-up (`evidence/defects.json`), outside git, so this plan gives the complete facts of each
 entry. The evidence of each step (logs, experiments, row differences) is in `evidence/steps/step-NNN/` of that job
@@ -587,6 +591,12 @@ and a proposed check. "Step N" is the step of the catch-up that found the entry.
 - **State (2026-11-27):** open. It left change R9 at its gate A: the guard of BD-14 does not remove it, because the
   difference showed at step 16 also in runs of `TcpNewReno`, which had the guard then. It needs an analysis of its own
   before a design.
+- **State (2026-12-06):** repaired by `c5325d4448` on the branch `topic/baseline-catch-up-defect-repairs` (change F2,
+  part 2; part 1 `5336c633f8` adds the parameter `bytesInFlightRule`): `~Tcp` counts the bytes in flight by the rules of
+  the RFCs, without SACK the sequence rule of RFC 5681 less the window inflation of a fast recovery, and `LinuxTcp` and
+  `LegacyTcp` keep the count of Linux. The re-record is approved.
+- **State (2026-12-06):** repaired by `9a98581261`, on master on 2026-12-06 through the pull request #1597 (change F2,
+  part 2; part 1 `996a64bc51` adds the parameter).
 - **Place:** `TcpClassicAlgorithmBase::getBytesInFlight()`. From `5414ba0b34` (step 16).
 - **Fault:** the count has an inferred SACK for each duplicate ACK and lost marks, always. The room to send equals the
   room of RFC 5681, except after a timeout, where the lost marks keep the room smaller. That difference is a mechanism
@@ -601,6 +611,12 @@ and a proposed check. "Step N" is the step of the catch-up that found the entry.
 - **State (2026-11-27):** open. It left change R9 at its gate A. The sentence below that RFC 6675 defines its pipe only
   for the recovery is not exact: step (3) of RFC 6675 section 5, Limited Transmit before the recovery, also sends by the
   pipe. It needs an analysis of its own before a design.
+- **State (2026-12-06):** repaired by `c5325d4448` on the branch `topic/baseline-catch-up-defect-repairs` (change F2,
+  part 2; part 1 `5336c633f8` adds the parameter `bytesInFlightRule`): `~Tcp` counts the bytes in flight by the rules of
+  the RFCs, with SACK the sequence rule outside a recovery and the pipe of RFC 6675 in it, and `LinuxTcp` and
+  `LegacyTcp` keep the count of Linux. The re-record is approved.
+- **State (2026-12-06):** repaired by `9a98581261`, on master on 2026-12-06 through the pull request #1597 (change F2,
+  part 2; part 1 `996a64bc51` adds the parameter).
 - **Place:** the count of the bytes in flight with SACK. From `958dee5cf3` (step 21).
 - **Fault:** the count is the outstanding bytes less the SACKed and lost bytes, plus the retransmitted bytes, always.
   RFC 6675 defines its pipe only for the recovery, so this is a mechanism of Linux with no parameter. The maintainer
@@ -776,6 +792,12 @@ and a proposed check. "Step N" is the step of the catch-up that found the entry.
 
 - **State (2026-11-26):** open. Added by the maintainer on 2026-11-26 ("agreed"). Not in the scope of
   [baseline-catch-up-defect-repairs.md](../done/baseline-catch-up-defect-repairs.md) until a revision of that plan takes it.
+- **State (2026-12-07):** the second gate A of F8 approved ("yes, I approve", with the recommended answers of the
+  correctness review, `runs/f8/correctness-review.md`): in the scope of F8, with BD-54 and N3 in one change: the
+  receiver puts the SACK blocks on each segment while out-of-order data stays (RFC 2018 section 4), with no parameter,
+  LegacyTcp included; the third change.
+- **State (2026-12-08):** repaired by `6e88348001`, on master on 2026-12-08 through the pull request #1616 (F8, the
+  second set).
 - **Place:** `TcpConnection::addSacks()` clears `snd_sack` after one segment
   ([TcpConnectionSackUtil.cc](../../src/inet/transportlayer/tcp/TcpConnectionSackUtil.cc)), and
   `TcpConnection::writeHeaderOptions()` adds SACK blocks only while `snd_sack` or `snd_dsack` is set
@@ -797,6 +819,12 @@ and a proposed check. "Step N" is the step of the catch-up that found the entry.
 
 - **State (2026-11-26):** open. Added by the maintainer on 2026-11-26 ("agreed"). Not in the scope of
   [baseline-catch-up-defect-repairs.md](../done/baseline-catch-up-defect-repairs.md) until a revision of that plan takes it.
+- **State (2026-12-07):** the second gate A of F8 approved ("yes, I approve", with the recommended answers of the
+  correctness review, `runs/f8/correctness-review.md`): in the scope of F8, in one change with BD-53 and N3: an ACK with
+  new SACK information counts as a duplicate ACK with or without data (DupThresh counting, PRR and step (C) in a
+  recovery), and only a cumulative ACK resets DupAcks (N3, below); no parameter.
+- **State (2026-12-08):** repaired by `6e88348001`, with its part N3, on master on 2026-12-08 through the pull request
+  #1616 (F8, the second set).
 - **Place:** `Rfc6675Recovery::isDuplicateAck()` asks for an ACK with no data
   ([Rfc6675Recovery.cc](../../src/inet/transportlayer/tcp/flavours/Rfc6675Recovery.cc)), and
   `TcpAlgorithmBase::countDuplicateAck()` calls `receivedDuplicateAck()` only for a duplicate ACK
@@ -808,6 +836,11 @@ and a proposed check. "Step N" is the step of the catch-up that found the entry.
   (`prrCwndReduction()`) and no step C, so its delivered data counts only at the next pure duplicate ACK, and the
   retransmissions wait for it. Only a peer that puts SACK blocks on data segments sends such ACKs: Linux, or INET after
   a repair of BD-53. Found in the code; not run.
+- **Fault, second part (N3, the correctness review of F8, 2026-12-07):** `TcpAlgorithmBase::countDuplicateAck()`
+  resets DupAcks and limitedTransmitBytes at each ACK at SND.UNA that is not a duplicate ACK, such as a data segment or a
+  window update. RFC 6675 section 2 counts the duplicate ACKs "since the last cumulative acknowledgment", and section 5
+  resets them only at a cumulative ACK; Linux resets them only when SND.UNA advances (`tcp_reset_reno_sack()`). With
+  data in both directions this delays the recovery of DupThresh.
 - **Baselines:** none between INET hosts (BD-53).
 - **Repair:** count an ACK with new SACK information as a duplicate ACK in `Rfc6675Recovery::isDuplicateAck()`, with or
   without data, as RFC 6675 section 2 says. Decide it with BD-53.
@@ -1274,6 +1307,9 @@ and a proposed check. "Step N" is the step of the catch-up that found the entry.
 - **State (2026-11-29):** open. Found by change R10 of
   [baseline-catch-up-defect-repairs.md](../done/baseline-catch-up-defect-repairs.md) and named at the gate A of R18; a later
   change of that plan repairs it.
+- **State (2026-12-08):** open. It was change F1 of the follow-up plan, deferred on 2026-12-02; the maintainer left it
+  out of that plan at its close ("F1 and F3 and deferred and won't be done in this plan"). Its repair starts when the
+  maintainer says so.
 - **Place:** the ini files of [examples/inet/nclients](../../examples/inet/nclients) and
   [examples/ipv6/nclients](../../examples/ipv6/nclients).
 - **Fault:** the random draws of the four `TelnetApp` clients share the stream rng-0, as in BD-36. R10 (C17, the delayed
@@ -1521,8 +1557,12 @@ and a proposed check. "Step N" is the step of the catch-up that found the entry.
 #### BD-71: an ACK that marks a loss sends new data before the recovery starts
 
 - **State (2026-12-03):** in scope as change F6 of
-  [baseline-catch-up-defect-repairs-follow-up.md](baseline-catch-up-defect-repairs-follow-up.md); found by the analysis
+  [baseline-catch-up-defect-repairs-follow-up.md](../done/baseline-catch-up-defect-repairs-follow-up.md); found by the analysis
   of F2 on 2026-12-02.
+- **State (2026-12-06):** repaired by `4be5dba767` on the branch `topic/baseline-catch-up-defect-repairs` (change F6,
+  the last commit of the set with BD-78, BD-80 and BD-75): an ACK at which RACK marks a loss starts the recovery before
+  it sends new data. The re-record is approved.
+- **State (2026-12-06):** repaired by `0906ba118a`, on master on 2026-12-06 through the pull request #1596 (change F6).
 - **Place:** `Rfc6675Recovery::rackDetectAndMarkLost()` arms the reordering timer of RACK with zero delay
   (`Rfc6675Recovery.cc:729-743`); the timer enters the recovery (`TcpConnectionBase.cc:651-667`,
   `Rfc6675Recovery.cc:973-984`); the ACK sends new data by `sendData()` first (`TcpClassicAlgorithmBase.cc:154`).
@@ -1538,6 +1578,11 @@ and a proposed check. "Step N" is the step of the catch-up that found the entry.
   `inet__inet` stalls from 9.65 s to its timeout at 10.65 s, and four stored runs get more timeouts. The order of F6 is
   correct; the stall comes from BD-75 and BD-78, which the new data of the wrong order hid. F6 lands later, together with
   their repair (and BD-79 if the maintainer decides so), so that no run gets worse.
+- **State (2026-12-05):** gate A of F6 with BD-78, BD-80 and BD-75 approved ("I approve with all recommended
+  answers"). The recovery starts only if a lost segment stays after the cumulative ACK, as Linux
+  `tcp_time_to_recover()` checks `lost_out`: the first preview started a recovery for segments that the same ACK
+  acknowledges. F6 is the last commit of the set, after BD-78, BD-80 and BD-75, if the measurement in the image of
+  the CI confirms that no commit is worse than the one before it.
 - **Repair:** an ACK that marks a loss enters the recovery before it sends new data.
 - **Check:** an ACK of new data that marks a loss sends no new data before the retransmission of the lost segment.
 
@@ -1547,6 +1592,7 @@ and a proposed check. "Step N" is the step of the catch-up that found the entry.
 - **State (2026-12-03):** gate A of F5 approved ("I approve all").
 - **State (2026-12-04):** repaired by `b729f87240` on the branch `topic/baseline-catch-up-defect-repairs` (change
   F5): the SACK option is processed in the seven states in which the ACK is processed.
+- **State (2026-12-04):** repaired by `8d13c60882`, on master on 2026-12-04 through the pull request #1577 (change F5).
 - **Place:** `Rfc6675Recovery::processSACKOption()` (`Rfc6675Recovery.cc:427-432`); in INET 4.5 already
   (`TcpConnectionSackUtil.cc:44-47` at v4.5.0).
 - **Fault:** the SACK option is processed only in SYN_RCVD, ESTABLISHED, FIN_WAIT_1 and FIN_WAIT_2. A connection that
@@ -1565,6 +1611,7 @@ and a proposed check. "Step N" is the step of the catch-up that found the entry.
   only; the general rule is BD-76.
 - **State (2026-12-04):** repaired by `57c4ab5ed9` on the branch `topic/baseline-catch-up-defect-repairs` (change
   F7, on F5 without F6): the probe of a FIN with data sends the last segment again with its data and the FIN.
+- **State (2026-12-04):** repaired by `0c838651b8`, on master on 2026-12-04 through the pull request #1577 (change F7).
 - **Place:** `TcpConnection::sendTlpProbe()` (`TcpConnectionUtil.cc:2467-2480`).
 - **Fault:** when the last segment carried data and the FIN, the probe resends a bare FIN, so the missing data stays
   missing and the sender waits for its timeout. Linux merges the FIN into the last segment (`tcp_send_fin()`) and its
@@ -1576,6 +1623,21 @@ and a proposed check. "Step N" is the step of the catch-up that found the entry.
 #### BD-74: with SACK, an ACK that moves SND.UNA and carries new SACK information is no duplicate ACK
 
 - **State (2026-12-03):** open; the maintainer decides it later (gate A of F2 of the follow-up plan).
+- **State (2026-12-06):** in scope as a part of F8 of the follow-up plan (the maintainer: "yes"): the analysis of F8
+  ranks it by the timeouts that it causes in the stored runs, and the repair follows its gate A.
+- **State (2026-12-07):** gate A of F8 approved ("yes I approve", with the recommended answers): the repair, steps (1)
+  to (3) of RFC 6675 for an ACK that moves SND.UNA with new SACK information, because step (1) is a MUST in the mode
+  DupThresh; after the set of BD-83, BD-77, BD-79 and BD-76.
+- **State (2026-12-07):** the second gate A of F8 approved ("yes, I approve", with the recommended answers of the
+  correctness review, `runs/f8/correctness-review.md`): a defect only in the mode DupThresh (RFC 6675 section 5 MUST);
+  with RACK, RFC 8985 section 9.2 excludes RFC 6675 and INET follows RFC 5681. The repair counts the duplicate ACK and
+  runs steps (1) to (3) in DupThresh only, not in a recovery after a timeout, with the reading (b) of FlightSize (RFC
+  5681 section 3.2: only the data beyond cwnd is Limited Transmit) at each step (3); no parameter; the fourth change.
+- **State (2026-12-08):** the maintainer approved the previews (2026-12-08, "I approve"): the reading (b) applies at
+  each step (3) in both modes, because RFC 5681 section 3.2 defines FlightSize for the fast retransmit in either mode;
+  the commit is split into a move-only refactor, the reading (b), and the duplicate ACK of DupThresh.
+- **State (2026-12-08):** repaired by `0c03260fc2` and `72d5d45d3d`, after the refactor `c55b25aef4`, on master on
+  2026-12-08 through the pull request #1616 (F8, the second set).
 - **Place:** `Rfc6675Recovery::isDuplicateAck()` (`Rfc6675Recovery.cc:37-40`).
 - **Fault:** RFC 6675 section 2 counts an ACK that carries new SACK information as a duplicate ACK "even if it carries new
   data, changes the advertised window, or moves the cumulative acknowledgment point"; INET counts it only when it does
@@ -1588,6 +1650,12 @@ and a proposed check. "Step N" is the step of the catch-up that found the entry.
 
 - **State (2026-12-03):** open; found by the preview of F6 of the follow-up plan, and added by the maintainer at gate A
   of F6 ("yes I approve"); analyzed separately, after F2.
+- **State (2026-12-06):** repaired by `457c99ba71` on the branch `topic/baseline-catch-up-defect-repairs` (change F6,
+  the third commit of the set): RACK takes its reference from the cumulatively acknowledged segments too, and in a
+  recovery it detects after the cumulative ACK. The re-record is approved; the commit gives a reverse reduction of 20
+  lines.
+- **State (2026-12-06):** repaired by `57558d75c5`, on master on 2026-12-06 through the pull request #1596 (change F6,
+  the commit of BD-75).
 - **Place:** `Rfc6675Recovery::rackDetectAndMarkLost()` advances the reference of RACK only from SACKed regions
   (`Rfc6675Recovery.cc:617-648`), and `processSACKOption()` calls it only for an ACK with new SACK information
   (`Rfc6675Recovery.cc:567-570`).
@@ -1600,13 +1668,28 @@ and a proposed check. "Step N" is the step of the catch-up that found the entry.
   in a recovery) removes 2 of the 3 timeouts that F6 adds there, but adds timeouts in `inet_inet_2a`, `inet_inet_2b`
   and `arptest` (the preview report of F6, `runs/f6/scratch-seven-runs.txt`).
 - **State (2026-12-04):** joins F6, which is kept back until this entry and BD-78 are repaired with it ("yes").
-- **Repair:** to decide: step 2 of RFC 8985 for the cumulatively acknowledged segments, as Linux.
+- **State (2026-12-05):** gate A approved ("I approve with all recommended answers"), as a commit of its own in the
+  set of F6. The scratch repair made runs worse because it deviated from Linux elsewhere: NextSeg did not send a marked
+  tail above every SACK block, a retransmission had no rule for an ambiguous ACK, and the reordering check and the
+  detection did not run for a cumulative ACK outside a recovery.
+- **Repair:** RFC 8985 section 6.2 steps 2, 3 and 5 for the cumulatively acknowledged segments, as Linux
+  `tcp_clean_rtx_queue()`, `tcp_rack_advance()` and `tcp_rack_mark_lost()`: a retransmission is no reference when the
+  TSecr of the ACK is older than its last send or when its RTT is below the minimum RTT; the detection runs after
+  SND.UNA moves and before PRR; NextSeg walks up to snd_max, as `tcp_xmit_retransmit_queue()`. RACK.rtt takes the order
+  of Linux (the last segment processed: the SACKed ones first, then the cumulative ones in the order of the sequence),
+  not that of RFC 8985 (the segment sent last); a comment names the difference.
 - **Check:** a lost tail behind a partial ACK without SACK blocks is repaired by RACK, with no timeout.
 
 #### BD-76: the RTT measurement ends only at the retransmission timeout, so Karn's rule breaks at other retransmissions
 
 - **State (2026-12-03):** open; found by the preview of F7 of the follow-up plan, and added by the maintainer at gate A
   of F5 and F7 ("I approve all"); decided later.
+- **State (2026-12-06):** in scope as a part of F8 of the follow-up plan (the maintainer: "yes"): the analysis of F8
+  ranks it by the timeouts that it causes in the stored runs, and the repair follows its gate A.
+- **State (2026-12-07):** gate A of F8 approved ("yes I approve", with the recommended answers): a small commit with no
+  parameter; it moves no stored result, so it gets a protocol test and no re-record.
+- **State (2026-12-07):** repaired by `6c7bd465d7`, on master on 2026-12-07 through the pull request #1606 (F8, the set
+  of six).
 - **Place:** `TcpAlgorithmBase::rexmitTimerExpired()` ends the measurement (`TcpAlgorithmBase.cc:450`); no other
   retransmission does, and `TcpAlgorithmBase::segmentRetransmitted()` does not (`TcpAlgorithmBase.cc:1204-1208`).
 - **Fault:** RFC 6298 section 3: "RTT samples MUST NOT be made using segments that were retransmitted". Without the
@@ -1624,6 +1707,12 @@ and a proposed check. "Step N" is the step of the catch-up that found the entry.
 
 - **State (2026-12-03):** open; found by the preview of F7 of the follow-up plan, and added by the maintainer at gate A
   of F5 and F7 ("I approve all"); decided later.
+- **State (2026-12-06):** in scope as a part of F8 of the follow-up plan (the maintainer: "yes"): the analysis of F8
+  ranks it by the timeouts that it causes in the stored runs, and the repair follows its gate A.
+- **State (2026-12-07):** gate A of F8 approved ("yes I approve", with the recommended answers): a small commit with no
+  parameter.
+- **State (2026-12-07):** repaired by `b4af8858ad`, on master on 2026-12-07 through the pull request #1606 (F8, the set
+  of six).
 - **Place:** `TcpConnection::sendTlpProbe()`, the last segment (`TcpConnectionUtil.cc:2486-2507` after F7).
 - **Fault:** the probe sends the last `snd_mss` bytes, but with the timestamp option a segment holds only `snd_effmss`
   bytes, so with a full-size tail and an earlier unacknowledged segment `sendSegment()` cuts it at the original boundary
@@ -1637,6 +1726,10 @@ and a proposed check. "Step N" is the step of the catch-up that found the entry.
 
 - **State (2026-12-04):** open; found at gate B of F5, F6 and F7 of the follow-up plan, and added by the maintainer when
   F6 was kept back ("yes"); joins F6.
+- **State (2026-12-06):** repaired by `f8e9fde360` on the branch `topic/baseline-catch-up-defect-repairs` (change F6,
+  the first commit of the set): PRR counts its proportional quota in whole segments. The re-record is approved.
+- **State (2026-12-06):** repaired by `2570881ddf`, on master on 2026-12-06 through the pull request #1596 (change F6,
+  the commit of BD-78).
 - **Place:** `Rfc6675Recovery::prrCwndReduction()` (`Rfc6675Recovery.cc:762-797`): "All quantities are in bytes (Linux
   counts packets)".
 - **Fault:** in the proportional phase, `sndcnt` is rounded up to a byte, so it can be a part of a segment, and the
@@ -1646,13 +1739,24 @@ and a proposed check. "Step N" is the step of the catch-up that found the entry.
   sends nothing; Linux, with 5, 4, 4, 1 and 9 packets, gives 1 packet, whose new data would bring back the SACK that lets
   RACK find the lost tail (`runs/f6/bulktransfer-inet__inet-server-conn19-stall.txt` of the follow-up evidence).
 - **Baselines:** to measure; every run with SACK recovery and PRR can move.
-- **Repair:** to decide: compute `sndcnt` in segments of `snd_mss`, as Linux.
+- **State (2026-12-05):** gate A approved ("I approve with all recommended answers"), as a commit of its own in the
+  set of F6, with no parameter: RFC 6937 section 8 allows an implementation that counts segments, and `Tcp.ned` says
+  so. With F6 and this repair, the 105 stored TCP runs have the timeouts of the base (408, debug).
+- **Repair:** the proportional quota `CEIL(ssthresh * prrDelivered / priorCwnd)` is rounded up to whole segments of
+  `snd_effmss` before `prrOut` is subtracted, as Linux does the division in packets; the slow-start reduction bound
+  stays as it is.
 - **Check:** a partial ACK whose budget is a part of a segment sends one segment.
 
 #### BD-79: the restart after an idle period cuts cwnd while data is outstanding
 
 - **State (2026-12-04):** open; found at gate B of F5, F6 and F7 of the follow-up plan; the maintainer decides later
   whether it joins F6.
+- **State (2026-12-06):** in scope as a part of F8 of the follow-up plan (the maintainer: "yes"): the analysis of F8
+  ranks it by the timeouts that it causes in the stored runs, and the repair follows its gate A.
+- **State (2026-12-07):** gate A of F8 approved ("yes I approve", with the recommended answers): a small commit with no
+  parameter.
+- **State (2026-12-07):** repaired by `fb1d4fb68c`, on master on 2026-12-07 through the pull request #1606 (F8, the set
+  of six).
 - **Place:** `TcpAlgorithmBase::sendData()` (`TcpAlgorithmBase.cc:712-721`); `time_last_data_sent` is set for new data
   (`TcpAlgorithmBase.cc:1194`) and at the retransmission timeout (`:482`), not at a fast retransmit
   (`segmentRetransmitted()`, `:1204-1208`).
@@ -1662,8 +1766,296 @@ and a proposed check. "Step N" is the step of the catch-up that found the entry.
   (`tcp_slow_start_after_idle_check()`: `tp->packets_out` returns). In `bulktransfer` `inet__inet` with F6, cwnd falls
   from 8305 to 4380 at 10.4878 s, during the stall.
 - **Baselines:** to measure.
+- **State (2026-12-05):** open; it does not join F6 (gate A of F6, "I approve with all recommended answers"). On top
+  of F6, BD-78 and BD-75, a scratch repair moves one of the 105 stored TCP runs (`lan80211` `TwoHosts`, 8 timeouts
+  before and after) and changes no count of timeouts. Decided later.
 - **Repair:** to decide: restart only when no data is outstanding, as Linux.
 - **Check:** a recovery that waits for its timeout keeps cwnd until the timeout.
+
+#### BD-80: the bound of the reordering window of RACK is SRTT / 8, not SRTT
+
+- **State (2026-12-05):** in scope as a part of change F6 of the follow-up plan, as a commit of its own; found by the
+  preview of F6 with BD-78 and BD-75 on 2026-12-04; gate A approved it ("I approve with all recommended answers").
+- **State (2026-12-06):** repaired by `3e400032a1` on the branch `topic/baseline-catch-up-defect-repairs` (change F6,
+  the second commit of the set): the reordering window of RACK is bounded by SRTT. The re-record is approved.
+- **State (2026-12-06):** repaired by `c065a10cc4`, on master on 2026-12-06 through the pull request #1596 (change F6,
+  the commit of BD-80).
+- **Place:** `Rfc6675Recovery::rackDetectAndMarkLost()` (`Rfc6675Recovery.cc:680-681`).
+- **Fault:** RFC 8985 section 6.2 step 4 returns `min(RACK.reo_wnd_mult * RACK.min_RTT / 4, SRTT)`. Linux
+  `tcp_rack_reo_wnd()` writes the bound as `tp->srtt_us >> 3`, and `srtt_us` holds 8 * SRTT, so its bound is SRTT.
+  INET divides its SRTT, which has no such scale, by 8. The window is then too small, and RACK marks a segment lost
+  that only arrives late.
+- **Baselines:** to measure in the image of the CI, in the chain of F6. The repair of BD-75 without step 3 and without
+  this bound fails two more Linux packetdrill scripts (`fast_recovery`, `prr-ss-ack-below-snd_una-cubic`).
+- **Repair:** the bound is SRTT.
+- **Check:** a segment that arrives late, inside a window above SRTT / 8 and below SRTT, is not sent again.
+
+#### BD-81: the minimum RTT has the 1-ms step of the timestamp clock, so RACK refuses the ACK of a fast retransmission
+
+- **State (2026-12-05):** open; found by the preview of F6 with BD-78 and BD-75 on 2026-12-04; added by the maintainer
+  at gate A of F6 ("I approve with all recommended answers"), which accepts its effect on `arptest` in the set of F6;
+  decided later.
+- **State (2026-12-06):** in scope as a part of F8 of the follow-up plan (the maintainer: "yes"): the analysis of F8
+  ranks it by the timeouts that it causes in the stored runs, and the repair follows its gate A.
+- **State (2026-12-07):** gate A of F8 approved ("yes I approve", with the recommended answers): the form of Linux, one
+  RACK.min_RTT from the send times, a global minimum, which also sets the reordering window; the windowed filter of
+  Linux is BD-88; the second change of F8.
+- **State (2026-12-07):** repaired by `0b65540090`, on master on 2026-12-07 through the pull request #1606 (F8, the set
+  of six).
+- **Place:** `TcpAlgorithmBase::rttMeasurementCompleteUsingTS()` (`TcpAlgorithmBase.cc:680`) and the minimum RTT that
+  it feeds (`TcpAlgorithmBase.cc:630-631`); the rule of RACK for a retransmission whose RTT is below the minimum RTT.
+- **Fault:** with the timestamp option, INET takes each RTT sample from the timestamp clock, whose step is 1 ms, so
+  the minimum RTT is never below 1 ms. RACK takes a retransmission as a reference only when its RTT is not below the
+  minimum RTT (Linux `tcp_rack_advance()`). On a path with an RTT below 1 ms, the ACK of a fast retransmission is
+  then always ambiguous, and a segment that was sent before the retransmission and is lost is never marked. Linux
+  `tcp_ack_update_rtt()` prefers the RTT of the send stamps, in microseconds, so its minimum RTT is the true one.
+- **Baselines:** `examples/ethernet/arptest`, the client `conn-6`, with the set of F6: the ACK of the retransmission
+  comes after 0.79 ms, the FIN segment that was sent before it stays unmarked, and the timeout at 2.1962 s sends it
+  again (0 timeouts before the set, 1 with it).
+- **Repair:** to decide: the minimum RTT of RACK from the send times, as Linux.
+- **Check:** to decide.
+
+#### BD-82: an ACK that ends a recovery starts no new recovery for a loss that it finds
+
+- **State (2026-12-05):** open; found by the preview of F6 with BD-78 and BD-75 on 2026-12-04; added by the maintainer
+  at gate A of F6 ("I approve with all recommended answers"); decided later.
+- **State (2026-12-06):** in scope as a part of F8 of the follow-up plan (the maintainer: "yes"): the analysis of F8
+  ranks it by the timeouts that it causes in the stored runs, and the repair follows its gate A.
+- **State (2026-12-07):** gate A of F8 ("yes I approve"): it stays open until BD-85 lands, because both act at the ACK
+  that ends a recovery.
+- **State (2026-12-07):** the second gate A of F8 approved ("yes, I approve", with the recommended answers of the
+  correctness review, `runs/f8/correctness-review.md`): the form of Linux: after step (A), a new recovery (a new
+  ssthresh, a new PRR episode) while marked-lost data stays, or by the duplicate-ACK steps in DupThresh, with no forced
+  resend of an already retransmitted SND.UNA (RFC 5681 section 4.3 MUST lower twice); no parameter; the fifth change.
+- **State (2026-12-08):** repaired by `07d2386061`, on master on 2026-12-08 through the pull request #1616 (F8, the
+  second set).
+- **Place:** the end of the recovery in `Rfc6675Recovery` (the ACK that covers the recovery point).
+- **Fault:** at the ACK that ends a recovery, Linux first leaves the recovery and then starts a new one for a loss
+  that this ACK marks (`tcp_fastretrans_alert()`, step D and then step E). INET ends the recovery and starts no new
+  one at that ACK.
+- **Baselines:** a scratch repair on the set of F6 gives a mixed result over the 105 stored TCP runs: the three
+  `bulktransfer` runs have 1 timeout each, and `arptest2` and `nclients` have one more
+  (`e1-recovery-ending-ack.patch` of the scratch of the preview).
+- **Repair:** to decide.
+- **Check:** to decide.
+
+#### BD-83: PRR never gets the count of the newly lost bytes
+
+- **State (2026-12-05):** open; found by the preview of F6 with BD-78 and BD-75 on 2026-12-04; added by the maintainer
+  at gate A of F6 ("I approve with all recommended answers"); decided later.
+- **State (2026-12-06):** in scope as a part of F8 of the follow-up plan (the maintainer: "yes"): the analysis of F8
+  ranks it by the timeouts that it causes in the stored runs, and the repair follows its gate A.
+- **State (2026-12-07):** gate A of F8 approved ("yes I approve", with the recommended answers): a small commit with no
+  parameter, which cites RFC 9937 (it obsoletes RFC 6937).
+- **State (2026-12-07):** repaired by `7d6135142b`, on master on 2026-12-07 through the pull request #1606 (F8, the set
+  of six).
+- **Place:** `Rfc6675Recovery::prrCwndReduction()` and its callers.
+- **Fault:** the reduction of PRR always gets 0 for the newly lost data of the ACK. Linux `tcp_cwnd_reduction()` gets
+  `rs->losses`, the packets that the ACK marked lost, and the choice between the two bounds of the slow-start
+  reduction uses it.
+- **Baselines:** to measure.
+- **Repair:** to decide: pass the newly lost data of the ACK, as Linux.
+- **Check:** to decide.
+
+#### BD-84: after a timeout, a go-back retransmission that RACK marks lost again waits for the next timeout
+
+- **State (2026-12-06):** open; found by the preview of F6 in the approved order on 2026-12-05; added by the
+  maintainer on 2026-12-06 ("yes": the open entries of TCP join the follow-up plan as F8).
+- **State (2026-12-07):** gate A of F8 ("yes I approve"): it stays open, and its sentence about Linux is corrected
+  below. The analysis of F8 found no stored run on master `f3fad51f97` with a timeout of this cause, and its two scratch
+  repairs move no stored run; a repair comes only with a protocol test.
+- **State (2026-12-07):** the second gate A of F8 approved ("yes, I approve", with the recommended answers of the
+  correctness review, `runs/f8/correctness-review.md`): in a recovery after a timeout, the segments below snd_nxt that
+  are marked lost and not resent since the mark go first (RFC 6675 section 5.1, both modes); with RACK a lost
+  retransmission or a mark of the reordering timer starts a fast recovery with a reduction (RFC 5681 section 4.3, RFC
+  8985 section 9.3); DupThresh keeps the block of RFC 6675 section 5.1; no parameter; the sixth change.
+- **State (2026-12-08):** the maintainer approved the previews (2026-12-08, "I approve"): part 1 (the marked holes first
+  in a recovery after a timeout, RFC 6675 section 5.1 SHOULD) stays, although it rarely acts after BD-86 and BD-82.
+- **State (2026-12-08):** repaired by `bfa9a66153`, on master on 2026-12-08 through the pull request #1616 (F8, the
+  second set).
+- **Place:** the go-back after a timeout and the block of RFC 6675 section 5.1 in `Rfc6675Recovery`, which starts no
+  recovery before the RecoveryPoint of a timeout.
+- **Fault:** after a timeout, the go-back resends the outstanding data. When a retransmission of the go-back is lost
+  again, RACK marks it, but no recovery starts before the RecoveryPoint, and the go-back sends from snd_nxt, so the
+  marked segment waits for the next timeout. Linux, in its Loss state after a timeout, resends the segments marked lost
+  from the head of the queue (`tcp_process_loss()` sets `REXMIT_LOST`, then `tcp_xmit_retransmit_queue()`), and when
+  RACK finds a lost retransmission (`FLAG_LOST_RETRANS`) it leaves Loss for Recovery (the analysis of F8, Linux v7.0.14).
+  RFC 8985 section 9.2 says that RFC 6675 must not be used with RACK-TLP, because it does not handle lost
+  retransmissions.
+- **Baselines:** `examples/inet/nclients` `filetransfer`, `cli[0]`, the timeout at 4.3137 s (debug, the preview of F6).
+  The analysis of F8 counts it over the stored runs.
+- **Repair:** to decide.
+- **Check:** to decide.
+
+#### BD-85: no tail loss probe is armed after the ACK that ends a recovery
+
+- **State (2026-12-06):** open; found by the preview of F6 in the approved order on 2026-12-05; added by the
+  maintainer on 2026-12-06 ("yes": the open entries of TCP join the follow-up plan as F8).
+- **State (2026-12-07):** gate A of F8 approved ("yes I approve", with the recommended answers): the probe is armed at
+  the ACK that ends a recovery, by RFC 8985 section 7.2 with its condition of no SACKed segments, with no parameter; the
+  first change of F8.
+- **State (2026-12-07):** repaired by `eb10bf6569`, on master on 2026-12-07 through the pull request #1606 (F8, the set
+  of six).
+- **Place:** the arming of the probe timeout of RFC 8985 section 7 at the ACK that ends a recovery; the analysis of F8
+  finds the exact place.
+- **Fault:** a recovery ends with segments in flight that are all lost, and the ACK that ends it arms no probe
+  timeout, so the connection waits for its retransmission timeout. RFC 8985 section 7.2 schedules the probe after an
+  ACK while the sender has data in flight and is in no recovery; the analysis of F8 checks what Linux does at this ACK.
+- **Baselines:** `examples/inet/nclients` `filetransfer`, `cli[2]`, the timeout at 3.136 s (debug, the preview of F6).
+  The analysis of F8 counts it over the stored runs.
+- **Repair:** to decide.
+- **Check:** to decide.
+
+#### BD-86: the reordering timer of RACK in a recovery sends by a stale pipe
+
+- **State (2026-12-07):** open; found by the analysis of F8 of the follow-up plan on 2026-12-07 (N1 of its report);
+  added at gate A of F8 ("yes I approve"); decided later.
+- **State (2026-12-07):** the second gate A of F8 approved ("yes, I approve", with the recommended answers of the
+  correctness review, `runs/f8/correctness-review.md`): at the reordering timer the pipe is computed again, and step (C)
+  sends only when the timer marked a loss (the condition of Linux), with no parameter; the second change.
+- **State (2026-12-08):** repaired by `de138239d9`, on master on 2026-12-08 through the pull request #1616 (F8, the
+  second set).
+- **Place:** `Rfc6675Recovery::reoTimeout()` (`Rfc6675Recovery.cc:1077` on `f3fad51f97`) calls `stepC()` without
+  `setPipe()`.
+- **Fault:** in a recovery, the reordering timer marks segments lost and sends by step (C) with the pipe of the last
+  ACK, which still counts the marked segments. Linux `tcp_rack_reo_timeout()` sends by the current
+  `tcp_packets_in_flight()`, and only when the timer changed it.
+- **Baselines:** no timeout of the stored runs has it as its first cause. In `examples/inet/nclients` at 0.142 s and
+  0.148 s the segments that the timer marks wait for the next ACK. Its scratch repairs give 409 and 411 timeouts in
+  place of 407 over the 105 stored TCP runs, by changes of trajectory in `bulktransfer`.
+- **Repair:** to decide.
+- **Check:** to decide.
+
+#### BD-87: a fast retransmit does not restart the retransmission timer
+
+- **State (2026-12-07):** open; found by the analysis of F8 of the follow-up plan on 2026-12-07 (N2 of its report);
+  added at gate A of F8 ("yes I approve"); decided later.
+- **State (2026-12-07):** the second gate A of F8 approved ("yes, I approve", with the recommended answers of the
+  correctness review, `runs/f8/correctness-review.md`): INET breaks the MUST of RFC 6298 section 5; the retransmission
+  timer restarts when the segment at SND.UNA is retransmitted outside a timeout (fast retransmit, step (C), a
+  retransmission of RACK or the probe), in all flavours, with no parameter; the first change after the set of six.
+- **State (2026-12-08):** repaired by `b27735d894`, on master on 2026-12-08 through the pull request #1616 (F8, the
+  second set).
+- **Place:** the retransmission timer at a fast retransmit of `TcpReno` (the flavours without SACK and TLP).
+- **Fault:** the timer counts from the last ACK of new data, also when the fast retransmit leaves much later, so the
+  timeout can fire before the ACK of the fast retransmission can come back. RFC 6298 section 5 starts the timer only
+  when it does not run, and restarts it only at an ACK of new data; Linux `tcp_xmit_retransmit_queue()` rearms it when
+  it resends the head of the queue.
+- **Baselines:** `examples/inet/tcpwindowscale` `WS_enabled`: its 2 timeouts, at 14.340 s and 30.217 s, are spurious
+  (RTT 1.13 s, RTO 1.91 s and 1.96 s; the ACK of the fast retransmission comes at 14.693 s and 30.514 s). Its scratch
+  repair gives 408 timeouts in place of 407 over the 105 stored TCP runs: `tcpwindowscale` keeps 2, later, and
+  `nclients` gets 1 more.
+- **Repair:** to decide.
+- **Check:** to decide.
+
+#### BD-88: the minimum RTT of RACK is a global minimum, not the windowed filter of Linux
+
+- **State (2026-12-07):** open; added at gate A of F8 ("yes I approve"), with the form of Linux for BD-81; decided
+  later.
+- **State (2026-12-07):** the second gate A of F8 approved ("yes, I approve", with the recommended answers of the
+  correctness review, `runs/f8/correctness-review.md`): a windowed filter of the minimum RTT (RFC 8985 section 6.2 step
+  1 SHOULD), with a parameter for the window, because the RFC gives no length: 300 s in Tcp, infinite in LegacyTcp; the
+  skip of the samples of delayed ACKs of Linux stays out for now; the seventh change.
+- **State (2026-12-08):** repaired by `b2a8f37cf7`, on master on 2026-12-08 through the pull request #1616 (F8, the
+  second set).
+- **Place:** the minimum RTT that RACK takes (`TcpAlgorithmBase`, the variable `minRtt`).
+- **Fault:** after BD-81, RACK.min_RTT is the minimum of all RTT samples of the connection. Linux keeps a windowed
+  minimum (`tcp_min_rtt()`, a filter over the time `tcp_min_rtt_wlen`, 300 s by default from memory, not checked in
+  the source), so a path whose RTT grows forgets its old minimum.
+- **Baselines:** to measure.
+- **Repair:** to decide.
+- **Check:** to decide.
+
+#### BD-89: the first burst after a PMTUD restore of the MSS still uses the reduced MSS
+
+- **State (2026-12-07):** found by the previews of F8 (2026-12-07); added at the second gate A of F8 ("yes, I approve"),
+  with a low priority; the eighth change of F8.
+- **State (2026-12-08):** repaired by `790c37a2ec`, on master on 2026-12-08 through the pull request #1616 (F8, the
+  second set).
+- **Place:** `TcpConnection::sendData()` sizes the segments of a burst (`TcpConnectionUtil.cc:2082` on `f3fad51f97`)
+  before `sendSegment()` restores the MSS after the timeout of PMTUD (`TcpConnectionUtil.cc:1682-1704`).
+- **Fault:** the restored MSS takes effect one burst late; `tcp_pmtud_restore_1` shows it at 3.001 s. No RFC is broken:
+  RFC 1191 section 6.3 lets a host detect increases (MAY), and a segment smaller than Eff.snd.MSS is allowed. Linux
+  `tcp_current_mss()` takes the PMTU of the route before each push is sized.
+- **Baselines:** to measure.
+- **Repair:** check the timeout of the restore before the burst is sized; no parameter.
+- **Check:** `tcp_pmtud_restore_1`, whose expectations change again, or a protocol test.
+
+#### BD-90: the sender compares its window with the size of a segment without its SACK option
+
+- **State (2026-12-08):** found by the previews of the second set of F8 (N4 of their report) as "the slow-start
+  reduction bound of PRR counts bytes, not segments"; added by the maintainer with the approval of the previews ("I
+  approve"); analysed later.
+- **State (2026-12-08):** the analysis of F9 (`runs/f9/bd90`) corrects the fault. RFC 9937 counts bytes, and INET
+  follows it. On master `a60e52cfd3`, the budget of PRR is a part of a segment at 223 of the 2180 ACKs of `bulktransfer`
+  `inet__inet`; counted in packets, as Linux counts, 211 of them send nothing either, and at 12 the delivered segments
+  were shorter by their SACK option. Gate A of F9 approved ("I approve"): the third change of F9, for step (C) and for
+  the sender SWS avoidance.
+- **State (2026-12-08):** repaired by `6b56624584`, on master on 2026-12-08 through the pull request #1618 (F9).
+- **Place:** the gate of step (C) in `Rfc6675Recovery::stepC()`, and `swsHold` in `TcpConnection::sendData()`.
+- **Fault:** while a host holds out-of-order data, its data segments carry a SACK option (since BD-53) and less data,
+  but both places compare with `snd_effmss`, which counts only the timestamp option. In a recovery, the delivery of one
+  such segment gives a budget that is 8 to 24 bytes too small, and the ACK sends nothing; outside, a full-sized segment
+  is held when the window has room for it, but not for the option. RFC 9293 section 3.7.1 counts the options of the
+  segment, and Linux `tcp_current_mss()` takes the SACK blocks off.
+- **Baselines:** 11 fingerprint runs and 11 statistics files; the three `bulktransfer` runs lose their timeout (the
+  previews).
+- **Repair:** the new `TcpConnection::calculateCurrentMss()`, the effective MSS less the SACK option of now, in both
+  places; no parameter.
+- **Check:** `Rfc9937PrrBudgetWithSackOption.test` and `Rfc9293SwsWithSackOption.test`.
+
+#### BD-91: a receiver that reads explicitly acknowledges each segment at once
+
+- **State (2026-12-08):** in scope as a part of F9 of the follow-up plan (the maintainer: "yes"); found by the
+  correction of the commit of BD-53 (the candidate N5).
+- **State (2026-12-08):** gate A of F9 approved ("I approve"): the first change of F9. It also moves two runs of
+  `examples/inet/tcpapp`, whose first data come with the ACK of the handshake, before the application accepts the
+  connection.
+- **State (2026-12-08):** repaired by `c5f6c3ac45`, on master on 2026-12-08 through the pull request #1618 (F9).
+- **Place:** `TcpConnection::processSegment1stThru8th()` (`TcpConnectionRcvSegment.cc:962` on `a60e52cfd3`), the branch
+  that sets `snd_sack` and `ack_now` when RCV.NXT moved.
+- **Fault:** the branch asks whether the receive queue holds any data (`getQueueLength() != 0`), also in-order data that
+  the application did not read. With `autoRead = false` each in-order segment then gets an ACK at once and loses the two
+  NOP options before the timestamp option, and the delayed ACK of RFC 9293 section 3.8.6.3 and RFC 5681 section 4.2 does
+  not work. RFC 5681 section 4.2 asks for an immediate ACK only for out-of-order data and for a segment that fills all
+  or part of a gap, and the code has that rule in another place. Linux `__tcp_ack_snd_check()` sends an ACK at once for
+  data in its out-of-order queue, not for data that the application did not read.
+- **Baselines:** to measure. No example, showcase or tutorial sets `autoRead = false`; 27 module tests do.
+- **Repair:** ask for data behind a hole, `TcpReceiveQueue::hasOutOfOrderData()`, as `hasSacksToSend()` does since
+  BD-53; no parameter.
+- **Check:** a protocol test: a host that reads explicitly receives 21 segments with no loss; today it sends 20 ACKs,
+  and with `autoRead = true` 11 (`runs/n5` of the evidence folder).
+
+#### BD-92: the retransmission timer does not restart in a recovery while a probe timeout is pending
+
+- **State (2026-12-08):** found by the analysis of BD-90, a gap of the repair of BD-87; gate A of F9 approved ("I
+  approve"): the second change of F9.
+- **State (2026-12-08):** repaired by `3921931951`, on master on 2026-12-08 through the pull request #1618 (F9).
+- **Place:** `TcpAlgorithmBase::rearmRexmitTimerOnRetransmission()`.
+- **Fault:** the function returns while the probe timer (TLP) is scheduled, because the probe restarts the
+  retransmission timer. But an ACK of new data armed the probe timer before the recovery, nothing cancels it at the
+  start of the recovery, and in a recovery it expires without a probe (RFC 8985 section 7.2) and without a restart. So
+  with RACK a fast retransmission of SND.UNA usually did not restart the timer, and the timeout could send the segment
+  again less than one RTO after it (RFC 6298 section 5, MUST). RFC 8985 section 8: the timers "are mutually exclusive".
+  Linux has one timer, and `tcp_xmit_retransmit_queue()` sets it to the retransmission timeout.
+- **Baselines:** 8 fingerprint runs and 5 statistics files (the previews).
+- **Repair:** in a recovery, cancel the probe timer and restart the retransmission timer; no parameter.
+- **Check:** `Rfc6298TimerInRackRecovery.test`; the timeout comes 30 ms too early before the repair.
+
+#### BD-93: new data at the arrival of an out-of-order segment has no SACK block
+
+- **State (2026-12-08):** found by the analysis of BD-90, a gap of the repair of BD-53; gate A of F9 approved ("I
+  approve"): the fourth change of F9.
+- **State (2026-12-08):** repaired by `d204897a1a`, on master on 2026-12-08 through the pull request #1618 (F9).
+- **Place:** `TcpConnection::processSegment1stThru8th()`, the order of the notification of the ACK and of the record of
+  the SACK block.
+- **Fault:** when an out-of-order segment also acknowledges data, the notification sends new data before the block of
+  the segment is recorded. Such a data segment has room for a SACK option and no SACK option (RFC 2018 section 4); the
+  ACK that follows has the block. Linux puts the segment into its out-of-order queue (`tcp_data_queue_ofo()`) before it
+  sends new data (`tcp_data_snd_check()`).
+- **Baselines:** 11 fingerprint runs and 11 statistics files (the previews).
+- **Repair:** record the block before the notification; no parameter.
+- **Check:** `Rfc2018SackOnDataAtArrival.test`.
 
 ## 5. What this plan does not establish
 
@@ -1671,3 +2063,17 @@ and a proposed check. "Step N" is the step of the catch-up that found the entry.
   `b436a63418`, except the spot check of section 1.
 - The "Repair" and "Check" lines are proposals. They are not designs, and no code or test for them exists.
 - The order of section 3 is a proposal. The maintainer decides the order and the scope of each change.
+
+## 6. Work of INET that waits for a repair of OMNeT++
+
+- **The re-record after the repair of `NeumaierSum`.** It was change F3 of the follow-up plan, deferred on 2026-12-02;
+  the maintainer left it out of that plan at its close on 2026-12-08.
+- **Fault, in OMNeT++:** `NeumaierSum` (`src/common/statsum_t.h`) computes `inf - inf` in its compensation term, so the
+  sum and the mean of a vector with an `inf` sample are `nan`, where they must be `inf`. It is reported as
+  omnetpp/omnetpp#1545 (2026-12-03), which is open on 2026-12-08.
+- **Baselines:** the rows `ssthresh:vector:sum` and `ssthresh:vector:mean` of the 2663 connections of change R28, and 18
+  other rows `vector:sum nan` of 17 files, such as `incomingDataRate` of `tutorials/wireless` `Wireless11` (counted on
+  2026-12-02).
+- **Work:** none in INET until the CI of INET runs an OMNeT++ with the repair. Then the statistical tests fail in these
+  rows; a measurement in the image of the CI finds every row that moves, the maintainer approves the values, and one
+  commit re-records them.

@@ -93,6 +93,10 @@ TcpEventCode TcpConnection::process_RCV_SEGMENT(Packet *tcpSegment, const Ptr<co
     // snapshot delivered-bytes so consumers can read this segment's newly
     // acked+sacked bytes as deliveredBytes - prrDeliveredMark (RFC 6937 PRR input)
     state->prrDeliveredMark = state->deliveredBytes;
+    // and the bytes that this segment marks lost (RFC 9937 section 6.2, SafeACK)
+    state->prrMarkedLostMark = state->markedLostBytes;
+    // and whether it SACKs new data (RFC 6675 section 2)
+    state->newSackInSegment = false;
     state->accEcnTsProgress = false;
 
     // reset the per-segment D-SACK detection (RFC 2883 loss undo)
@@ -748,6 +752,16 @@ TcpEventCode TcpConnection::processSegment1stThru8th(Packet *tcpSegment, const P
                 if (state->rcv_nxt != old_rcv_nxt && (tcpHeader->getSequenceNo() + payloadLength != state->rcv_nxt || receiveQueue->hasOutOfOrderData()))
                     state->ack_now = true;
 
+                // A data segment that the notification below sends reports an out-of-order
+                // arrival too (RFC 2018 section 4), as Linux, where the segment is in the
+                // out-of-order queue before new data leaves (BD-93). The immediate ACK of the
+                // arrival follows below and repeats the block.
+                if (state->sack_enabled && state->rcv_nxt == old_rcv_nxt && addedBytes > 0) {
+                    state->start_seqno = tcpHeader->getSequenceNo();
+                    state->end_seqno = tcpHeader->getSequenceNo() + payloadLength;
+                    state->snd_sack = true;
+                }
+
                 if (seqGreater(state->snd_una, old_snd_una)) {
                     // notify, but not of the ACK that completes the handshake in SYN_RCVD, as in
                     // processAckInEstabEtc(): it acknowledges only the SYN-ACK, the SYN is no data
@@ -759,8 +773,7 @@ TcpEventCode TcpConnection::processSegment1stThru8th(Packet *tcpSegment, const P
                         tcpAlgorithm->receivedAckForUnackedData(old_snd_una);
 
                     // in the receivedAckForUnackedData we need the old value
-                    state->dupacks = 0;
-                    state->limitedTransmitBytes = 0;
+                    resetDupAcksAfterAckOfNewData();
 
                     emit(dupAcksSignal, state->dupacks);
                 }
@@ -956,14 +969,14 @@ TcpEventCode TcpConnection::processSegment1stThru8th(Packet *tcpSegment, const P
                 EV_DETAIL << "SND_D-SACK SET (segment duplicates received range [" << dupStart << ".." << dupEnd << "))\n";
                 state->ack_now = true;
             }
-            else if (receiveQueue->getQueueLength() != 0) {
+            else if (receiveQueue->hasOutOfOrderData()) { // not in-order data that the application did not read yet (BD-91)
                 // RFC 2018, page 4:
                 // "If sent at all, SACK options SHOULD be included in all ACKs which do
                 // not ACK the highest sequence number in the data receiver's queue."
                 state->start_seqno = tcpHeader->getSequenceNo();
                 state->end_seqno = tcpHeader->getSequenceNo() + payloadLength;
                 state->snd_sack = true;
-                EV_DETAIL << "SND_SACK SET (rcv_nxt changed, but receiveQ is not empty)\n";
+                EV_DETAIL << "SND_SACK SET (rcv_nxt changed, but out-of-order data stays)\n";
                 state->ack_now = true; // although not mentioned in [Stevens, W.R.: TCP/IP Illustrated, Volume 2, page 861] seems like we have to set ack_now
             }
         }
@@ -1771,11 +1784,23 @@ bool TcpConnection::processAckInEstabEtc(Packet *tcpSegment, const Ptr<const Tcp
             discardUpToSeq--; // the FIN sequence number is not real data
         }
 
+        // RFC 8985 section 6.2 step 1: the minimum RTT takes the RTT of the send time of the
+        // most recently sent segment that this ACK delivers for the first time, as Linux
+        // tcp_clean_rtx_queue() and tcp_ack_update_rtt(); none when the ACK acknowledges a
+        // retransmission, by Karn's rule (BD-81). It is read before the scoreboard of the
+        // range is discarded, and taken after the algorithm has processed the range, so that
+        // the rule of RACK for a retransmission in the range checks the minimum of before
+        // this ACK, as tcp_rack_advance() does.
+        simtime_t latestSendTime = rexmitQueue->getLatestSendTimeOfOriginals(old_snd_una, discardUpToSeq, true);
+
         // Notify the algorithm while the scoreboard for the acked range is still
         // valid (i.e. before it is discarded below): transmit counts and SACK state
         // for [old_snd_una, discardUpToSeq) are what lets a recovery algorithm tell
         // reordering apart from loss.
         tcpAlgorithm->segmentsAcked(old_snd_una, discardUpToSeq);
+
+        if (latestSendTime >= SIMTIME_ZERO)
+            updateMinRtt(simTime() - latestSendTime);
 
         // acked data no longer needed in send queue
         sendQueue->discardUpTo(discardUpToSeq);
@@ -1864,8 +1889,7 @@ bool TcpConnection::processAckInEstabEtc(Packet *tcpSegment, const Ptr<const Tcp
             tcpAlgorithm->receivedAckForUnackedData(old_snd_una);
 
             // in the receivedAckForUnackedData we need the old value
-            state->dupacks = 0;
-            state->limitedTransmitBytes = 0;
+            resetDupAcksAfterAckOfNewData();
 
             emit(dupAcksSignal, state->dupacks);
         }

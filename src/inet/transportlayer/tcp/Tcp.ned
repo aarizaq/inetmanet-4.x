@@ -274,6 +274,18 @@ import inet.transportlayer.contract.ITcp;
 //    avoidance, and keeps its decrease and its once-per-RTT decision.
 //    `cwndLimitedCongestionAvoidance = false` gives the text of RFC 5681 in
 //    congestion avoidance, as INET 4.7 had it.
+//    The room to send of `TcpReno`, `TcpNewReno`, `DcTcp` and `TcpCubic` is
+//    cwnd less snd_nxt - snd_una: RFC 5681 limits the highest sequence number
+//    sent to SND.UNA plus cwnd (section 2). In a fast recovery without SACK, the
+//    inflation of steps 3 and 4 and the deflation of RFC 6582 leave this count
+//    instead of changing cwnd, so the recorded cwnd stays at ssthresh; in a
+//    SACK recovery, the count is the pipe of RFC 6675.
+//    Linux, by parameter: the count of the bytes in flight of Linux
+//    (tcp_packets_in_flight(), `bytesInFlightRule = "linux"`): the outstanding
+//    data less the SACKed and the lost data, plus the retransmitted data, at
+//    all times. Without SACK, each duplicate ACK counts as the SACK of one
+//    segment; the two counts then give the same room in a fast recovery when
+//    each segment is full-sized and no duplicate ACK is lost.
 //    Linux, by parameter: the window update of Linux, which keeps an ACK with a
 //    smaller window a duplicate ACK (`duplicateAckWindowRule`).
 //
@@ -320,7 +332,9 @@ import inet.transportlayer.contract.ITcp;
 //
 //  - RFC 8985 - The RACK-TLP Loss Detection Algorithm for TCP
 //    The default (`lossDetectionMode = "rack"`, `tlpEnabled`): time-based loss
-//    detection and tail loss probes. It needs SACK.
+//    detection and tail loss probes. It needs SACK. The minimum RTT of RACK is
+//    windowed, as section 6.2 recommends, with the window of Linux, 300 s
+//    (`rackMinRttWindow`).
 //    Linux, by parameter: the ticks of the reordering timer of a kernel
 //    (`rackReoTimerGranularity`).
 //
@@ -333,7 +347,10 @@ import inet.transportlayer.contract.ITcp;
 //
 //  - RFC 6937 - Proportional Rate Reduction for TCP
 //    On by default (`prrEnabled`), as RFC 8985 recommends: the window comes down
-//    over the recovery instead of at once. It needs SACK.
+//    over the recovery instead of at once. It needs SACK. The proportional part
+//    counts its quota in whole segments, as Linux counts it in packets and as
+//    section 8 of the RFC allows (section 3 writes it in bytes): a quota of a
+//    part of a segment sends one whole segment.
 //
 //  - RFC 5682 - Forward RTO-Recovery (F-RTO): An Algorithm for Detecting
 //    Spurious Retransmission Timeouts with TCP
@@ -516,6 +533,7 @@ simple Tcp extends SimpleModule like ITcp
         bool limitedTransmitEnabled = default(true); // Limited Transmit algorithm (RFC 3042) enabled/disabled, for each algorithm class but DumbTcp
         bool cwndLimitedSlowStart = default(true); // the slow start of TcpReno, TcpNewReno, DcTcp, TcpTahoe, TcpWestwood and TcpVegas grows cwnd only while cwnd is below twice the peak segments in flight of the current window of data, as Linux (tcp_is_cwnd_limited()) and RFC 7661 (experimental) section 4.4, so a window that the sender does not use does not grow; a deliberate deviation from the text of RFC 5681 (see RFC 5681 in the documentation above). false: each ACK that acknowledges new data grows cwnd by at most one SMSS, as RFC 5681 section 3.1 says and INET 4.7 did, also for a sender that the application or the receive window limits. TcpCubic has the limit with either value (RFC 9438 section 5.8)
         bool cwndLimitedCongestionAvoidance = default(true); // the congestion avoidance of TcpReno, TcpNewReno, DcTcp, TcpTahoe, TcpWestwood and TcpVegas grows cwnd only while the peak segments in flight of the current window of data reaches cwnd, as Linux (tcp_is_cwnd_limited()) does, so a window that the sender does not use does not grow; a deliberate deviation from the text of RFC 5681 (see RFC 5681 in the documentation above). RFC 7661 (experimental) section 4.4 says "A sender that is not cwnd-limited MUST NOT increase the cwnd when ACK packets are received in this phase", where this phase is its non-validated phase, in which less than half of cwnd is in use (pipeACK < (1/2)*cwnd), so this check is stricter than RFC 7661 and follows Linux. false: each ACK that acknowledges new data grows cwnd by about SMSS*SMSS/cwnd, as RFC 5681 section 3.1 says and INET 4.7 did, also for a sender that the application or the receive window limits. TcpCubic has the limit with either value (RFC 9438 section 5.8)
+        string bytesInFlightRule @enum("rfc","linux") = default("rfc"); // the count of the bytes in flight that cwnd limits, in TcpReno, TcpNewReno, DcTcp and TcpCubic: the room to send is cwnd less this count (TcpTahoe, TcpWestwood and TcpVegas always count snd_nxt - snd_una). "linux": as Linux tcp_packets_in_flight(), the outstanding bytes less the SACKed and the lost bytes, plus the retransmitted bytes, at all times; without SACK, each duplicate ACK counts as the SACK of one segment (tcp_add_reno_sack()), and a timeout marks all outstanding data lost; a fast recovery without SACK keeps cwnd at ssthresh and does not inflate it. "rfc": snd_nxt - snd_una, the sequence rule of RFC 5681 section 2; in a fast recovery without SACK less the window inflation of RFC 5681 section 3.2 steps 3 and 4 and RFC 6582 section 3.2 step 3, by which cwnd is not inflated but the room to send is the same; in a SACK recovery the pipe of RFC 6675 section 4 (SetPipe()). Limited Transmit keeps its own rules in both (RFC 3042; RFC 6675 section 5 step (3))
 
         // loss detection and recovery
         string lossDetectionMode @enum("dupthresh","rack") = default("rack"); // SACK loss detection: classic DupThresh (RFC 6675) or RACK time-based (RFC 8985). RACK requires sackSupport.
@@ -524,6 +542,7 @@ simple Tcp extends SimpleModule like ITcp
         bool tlpEnabled = default(true); // Tail Loss Probe (RFC 8985 section 7): about two SRTTs after the last transmission or ACK of new data, send one probe, so that its ACK starts the repair of a lost tail before the RTO. Requires sackSupport.
         bool prrEnabled = default(true); // Proportional Rate Reduction (RFC 6937) during fast recovery instead of classic cwnd inflation/halving. Requires sackSupport.
         bool frtoEnabled = default(false); // F-RTO spurious-RTO detection (RFC 5682, SACK-enhanced; Linux tcp_frto=2). Requires sackSupport. F-RTO decides at the first ACK after the timeout: the steps 2.b and 3 of RFC 5682 (new data, then the decision at the second ACK) are not modeled, so a delay spike with an ACK for each segment is not detected
+        double rackMinRttWindow @unit(s) = default(300s); // the window of the minimum RTT of RACK (RFC 8985 section 6.2 step 1: the sender "SHOULD track a windowed min-filtered estimate of recent RTT measurements", without a length): the minimum of the RTT samples of the last window, by the filter of Linux tcp_update_rtt_min() (win_minmax); 300 s as the default of Linux tcp_min_rtt_wlen; -1s: no window, the minimum of all samples of the connection, as INET 4.7. Another value that is not positive stops the run with an error
         bool lossUndoEnabled = default(false); // Undo a spurious cwnd/ssthresh reduction when D-SACK (RFC 2883) or timestamps (RFC 3522 Eifel) reveal the retransmission was unnecessary. Requires sackSupport.
         // Linux behaviors (no RFC)
         double rackReoTimerGranularity @unit(s) = default(0s); // model the kernel's jiffy-quantized REO timeout arming (Linux usecs_to_jiffies(timeout)+1: delay rounded UP to this granularity plus one extra tick, e.g. 4ms for an HZ=250 kernel); a sub-tick RACK deadline then fires whole ticks later, letting a dupthresh-timed SACK enter recovery first, as real kernels do. 0 = exact (default INET behavior)

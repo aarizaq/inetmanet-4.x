@@ -37,7 +37,13 @@ bool Rfc6675Recovery::isDuplicateAck(const TcpHeader *tcpHeader, uint32_t payloa
     if (seqLess(tcpHeader->getAckNo(), state->snd_una))
         return prrNewlyDelivered() > 0 && state->snd_una != state->snd_max;
 
-    return state->snd_una == tcpHeader->getAckNo() && payloadLength == 0 && state->snd_una != state->snd_max;
+    // A segment with data counts when it SACKs new data: the definition above, "even if it
+    // carries new data" (BD-54). The receiver puts SACK blocks on its data segments too
+    // (RFC 2018 section 4), and Linux runs tcp_fastretrans_alert() for an ACK with newly
+    // SACKed data, with or without data (FLAG_DATA_SACKED). prrNewlyDelivered() gives the
+    // bytes that this segment SACKed first.
+    return state->snd_una == tcpHeader->getAckNo() && (payloadLength == 0 || prrNewlyDelivered() > 0)
+           && state->snd_una != state->snd_max;
 
 }
 
@@ -99,13 +105,20 @@ void Rfc6675Recovery::stepC()
     // (C) If cwnd - pipe >= 1 SMSS, the sender SHOULD transmit one or more
     //     segments as follows:
     //"
+    lossMarkedSinceStepC = false;
     // "1 SMSS" is compared at the size segments are actually cut to (the
     // options-adjusted effective MSS): Linux's equivalent gate is in PACKETS
     // (tcp_packets_in_flight < snd_cwnd), so a PRR budget of exactly one
     // 1000-byte segment must not be swallowed by the 12-byte timestamp
     // overhead, or the second lost segment misses the recovery-entry burst.
-    while ((int32_t)state->snd_cwnd - (int32_t)state->pipe
-           >= (int32_t)(state->snd_effmss > 0 ? state->snd_effmss : state->snd_mss)) {
+    // Nor by the SACK option, which is on each segment of this host while it
+    // holds out-of-order data: such segments carry less data, the delivery of
+    // one gives a PRR budget of its size, and Linux tcp_current_mss() takes
+    // the SACK blocks off (BD-90).
+    uint32_t currentMss = conn->calculateCurrentMss();
+    if (currentMss == 0)
+        currentMss = state->snd_mss;
+    while ((int32_t)state->snd_cwnd - (int32_t)state->pipe >= (int32_t)currentMss) {
         //"
         // (C.1) The scoreboard MUST be queried via NextSeg () for the
         //       sequence number range of the next segment to transmit (if
@@ -156,6 +169,14 @@ void Rfc6675Recovery::stepC()
             if (retransmission && sentBytes > 0)
                 countUndoRetransmission(seqNum, seqNum + sentBytes);
 
+            // nor segmentRetransmitted() of the algorithm: Karn's rule (RFC 6298 section
+            // 3) ends a measurement of the RTT that times a byte of the retransmission
+            if (retransmission && sentBytes > 0) {
+                conn->getTcpAlgorithmForUpdate()->cancelRttMeasurement(seqNum, seqNum + sentBytes);
+                // and RFC 6298 section 5 for the timer (BD-87)
+                conn->getTcpAlgorithmForUpdate()->rearmRexmitTimerOnRetransmission(seqNum, seqNum + sentBytes);
+            }
+
             // new data moved snd_max, as in sendData() and sendOneNewSegment(); a
             // retransmission leaves the unacknowledged bytes as they are
             if (!retransmission)
@@ -180,6 +201,9 @@ void Rfc6675Recovery::stepC()
 void Rfc6675Recovery::receivedAckForUnackedData(uint32_t numBytesAcked)
 {
     ASSERT(state->lossRecovery);
+    // RACK marks the losses that the cumulative ACK shows before PRR and step (C) use
+    // the scoreboard (BD-75)
+    rackDetectAfterCumulativeAck();
     //"
     // Once a TCP is in the loss recovery phase, the following procedure
     // MUST be used for each arriving ACK:
@@ -188,9 +212,11 @@ void Rfc6675Recovery::receivedAckForUnackedData(uint32_t numBytesAcked)
     // delivered, instead of the classic inflate-per-dupack / deflate-on-exit.
     // Runs before stepA so a recovery-ending ACK still deflates to ssthresh there.
     if (state->prrEnabled && state->lossRecovery)
-        prrCwndReduction((int)prrNewlyDelivered(), 0, true /* snd_una advanced */);
+        prrCwndReduction((int)prrNewlyDelivered(), (int)prrNewlyLost(), true /* snd_una advanced */);
 
     stepA();
+    if (!state->lossRecovery && startRecoveryAfterRecoveryEnded())
+        return;
     stepB();
     stepC();
     //"
@@ -202,7 +228,116 @@ void Rfc6675Recovery::receivedAckForUnackedData(uint32_t numBytesAcked)
     //"
 }
 
-void Rfc6675Recovery::step4()
+void Rfc6675Recovery::limitedTransmitByPipe()
+{
+    //"
+    // (3.1) Set HighRxt to HighACK.
+    //"
+    state->highRxt = state->snd_una;
+
+    //"
+    // (3.2) Run SetPipe ().
+    //"
+    setPipe();
+
+    //"
+    // (3.3) If (cwnd - pipe) >= 1 SMSS, there exists previously unsent
+    //       data, and the receiver's advertised window allows, transmit
+    //       up to 1 SMSS of data starting with the octet HighData+1 and
+    //       update HighData to reflect this transmission, then return
+    //       to (3.2).
+    //"
+    // RFC 5681 section 3.2 leaves out of FlightSize the "additional data sent in limited
+    // transmit", the data beyond the congestion window (RFC 3042 section 2: up to cwnd plus
+    // 2*SMSS). So of the data that this step sends, only the bytes beyond what the window
+    // itself allows (cwnd less the bytes in flight of the sending by the window) count as
+    // Limited Transmit; RFC 6675 step (4.2) refers to that rule (BD-74, reading (b)).
+    uint32_t bytesInFlight = conn->getTcpAlgorithm()->getBytesInFlight();
+    uint32_t windowBytes = state->snd_cwnd > bytesInFlight ? state->snd_cwnd - bytesInFlight : 0;
+    uint32_t newBytes = 0;
+    while (state->limited_transmit_enabled
+           && (int32_t)state->snd_cwnd - (int32_t)state->pipe >= (int32_t)state->snd_mss) {
+        // Limited Transmit (RFC 3042, RFC 6675 step 3.3) sends only previously
+        // unsent data, from HighData+1, in both loss detection modes. NextSeg() is
+        // not part of this step: its rule 3 returns an old unSACKed segment when
+        // no new data waits, which would retransmit the first hole before the
+        // recovery starts. Linux sends only new data before a recovery too.
+        uint32_t seqNum = state->snd_max;
+        if (seqLE(seqNum + state->snd_mss, state->snd_una + state->snd_wnd)) {
+            state->snd_nxt = seqNum;
+            uint32_t oldSndMax = state->snd_max;
+            uint32_t sentBytes = conn->sendSegment(state->snd_mss);
+            if (sentBytes == 0) // no data left after the forward of snd_nxt
+                break;
+            state->pipe += sentBytes;
+            newBytes += state->snd_max - oldSndMax;
+            conn->emit(unackedSignal, state->snd_max - state->snd_una);
+        }
+        else
+            break;
+    }
+    if (newBytes > windowBytes)
+        state->limitedTransmitBytes += newBytes - windowBytes;
+}
+
+void Rfc6675Recovery::receivedAckForUnackedDataOutsideRecovery()
+{
+    //"
+    // Note that an ACK which carries new SACK data is counted as a duplicate
+    // acknowledgment under this definition even if it carries new data, changes
+    // the advertised window, or moves the cumulative acknowledgment point
+    //"
+    // (section 2). So section 5 runs for such an ACK of new data too: the cumulative ACK
+    // reset DupAcks to zero, this duplicate ACK makes it 1, and step (1) and step (2) did
+    // not start a recovery (startRecoveryOnLoss()); step (3) may send new data by the
+    // pipe (BD-74). Section 5 applies when "the TCP is not currently in loss recovery":
+    // not in the recovery of a timeout either, whose go-back sends the outstanding data
+    // first (RFC 5681 section 3.1; Linux sends no new data before the lost data in its
+    // state Loss). With RACK, RFC 8985 section 9.2 says that RFC 6675 "MUST NOT be used",
+    // and the ACK of new data sends by the window of RFC 5681 section 3.1.
+    bool rtoRecovery = state->afterRto
+            || (state->rtoRecoveryPoint != 0 && seqLess(state->snd_una, state->rtoRecoveryPoint));
+    if (!state->newSackInSegment || state->lossRecovery || rtoRecovery || state->lossDetectionMode == 1)
+        return;
+    state->duplicateAckOfNewData = true;
+    state->limitedTransmitBytes = 0;
+    limitedTransmitByPipe();
+}
+
+bool Rfc6675Recovery::startRecoveryAfterRecoveryEnded()
+{
+    // The ACK that ended the recovery by step (A) can show a loss above the old
+    // RecoveryPoint, in the next window of data: RFC 5681 section 4.3, "Loss in two
+    // successive windows of data ... should be taken as two indications of congestion
+    // and, therefore, cwnd (and ssthresh) MUST be lowered twice", and RFC 9937 section 6.4
+    // ends a PRR episode "before initiating a new PRR episode". Linux
+    // tcp_fastretrans_alert() leaves the recovery in its step D, and its step E enters a
+    // new one at the same ACK when data marked lost stays (tcp_time_to_recover():
+    // lost_out != 0). With DupThresh, the ACK is a duplicate ACK of RFC 6675 section 2
+    // when it carries new SACK information, and the TCP is no longer in loss recovery, so
+    // DupAcks is 1 after it, and steps (1) and (2) go to step (4) (BD-82).
+    if (isRecoveryBlockedAfterRto())
+        return false;
+    bool lossShown;
+    if (state->lossDetectionMode == 1)
+        lossShown = conn->getRexmitQueue()->getLost() > 0;
+    else {
+        if (!state->newSackInSegment)
+            return false;
+        state->duplicateAckOfNewData = true;
+        lossShown = state->reordering <= 1 || isLost(state->snd_una);
+    }
+    if (!lossShown)
+        return false;
+    EV_INFO << "The ACK that ends the recovery shows a loss in the next window: a new recovery starts\n";
+    // the new recovery retransmits the segments that are marked lost and not sent again
+    // (step (C), NextSeg ()), and not the segment at SND.UNA when it was sent again already
+    // (Linux tcp_xmit_retransmit_queue() skips a retransmitted segment)
+    step4(true, false);
+    return true;
+}
+
+void Rfc6675Recovery::step4(bool sndUnaAdvanced, bool retransmitSndUna)
 {
     //"
     // (4) Invoke fast retransmit and enter loss recovery as follows:
@@ -260,11 +395,11 @@ void Rfc6675Recovery::step4()
         // it snd_cwnd stays at the full reduced ssthresh and stepC's cwnd-pipe
         // loop floods every RACK-marked-lost segment at once -- a premature
         // multi-segment retransmit burst (Linux sends just the first hole and
-        // paces the rest over later ACKs). step4() is only reached from the
-        // duplicate-ACK path, so snd_una has not advanced (sndUnaAdvanced=false);
-        // on the reo-timer entry there is no new delivery, prrNewlyDelivered()==0,
-        // and prrCwndReduction() is an early-return no-op (behavior unchanged).
-        prrCwndReduction((int)prrNewlyDelivered(), 0, false);
+        // paces the rest over later ACKs). An ACK that ends a recovery and starts the
+        // next one has advanced snd_una (sndUnaAdvanced); on the reo-timer entry
+        // there is no new delivery, prrNewlyDelivered()==0, and prrCwndReduction() is
+        // an early-return no-op (behavior unchanged).
+        prrCwndReduction((int)prrNewlyDelivered(), (int)prrNewlyLost(), sndUnaAdvanced);
     }
 
     //"
@@ -275,7 +410,8 @@ void Rfc6675Recovery::step4()
     //       RescueRxt to the highest sequence number in the
     //       retransmitted segment.
     //"
-    conn->retransmitOneSegment(false); // this also sends retransmitted segments
+    if (retransmitSndUna)
+        conn->retransmitOneSegment(false); // this also sends retransmitted segments
 
     //"
     // (4.4) Run SetPipe ()
@@ -339,7 +475,12 @@ void Rfc6675Recovery::receivedDuplicateAck()
             // RFC 6675 section 5 step (2): HighACK is the highest byte that is cumulatively
             // acknowledged, so HighACK + 1 is SND.UNA. SND.UNA + 1 is a byte of the next segment
             // when the segment at SND.UNA is 1 byte long, and RACK marks a segment as a whole.
-            if (isLost(state->snd_una))
+            // With RACK, a segment that RACK marked lost at this ACK starts the recovery
+            // too, also when it is not at SND.UNA (Linux tcp_time_to_recover(): any
+            // lost_out), so that step (3) sends no new data before the recovery (BD-71).
+            bool rackMarked = state->lossDetectionMode == 1 && rackLossMarkedByAck;
+            rackLossMarkedByAck = false;
+            if (isLost(state->snd_una) || rackMarked)
                 step4();
             else {
                 //"
@@ -347,45 +488,7 @@ void Rfc6675Recovery::receivedDuplicateAck()
                 //     Limited Transmit [RFC5681], except that the number of octets
                 //     which may be sent is governed by pipe and cwnd as follows:
                 //"
-
-                //"
-                // (3.1) Set HighRxt to HighACK.
-                //"
-                state->highRxt = state->snd_una;
-
-                //"
-                // (3.2) Run SetPipe ().
-                //"
-                setPipe();
-
-                //"
-                // (3.3) If (cwnd - pipe) >= 1 SMSS, there exists previously unsent
-                //       data, and the receiver's advertised window allows, transmit
-                //       up to 1 SMSS of data starting with the octet HighData+1 and
-                //       update HighData to reflect this transmission, then return
-                //       to (3.2).
-                //"
-                while (state->limited_transmit_enabled
-                       && (int32_t)state->snd_cwnd - (int32_t)state->pipe >= (int32_t)state->snd_mss) {
-                    // Limited Transmit (RFC 3042, RFC 6675 step 3.3) sends only previously
-                    // unsent data, from HighData+1, in both loss detection modes. NextSeg() is
-                    // not part of this step: its rule 3 returns an old unSACKed segment when
-                    // no new data waits, which would retransmit the first hole before the
-                    // recovery starts. Linux sends only new data before a recovery too.
-                    uint32_t seqNum = state->snd_max;
-                    if (seqLE(seqNum + state->snd_mss, state->snd_una + state->snd_wnd)) {
-                        state->snd_nxt = seqNum;
-                        uint32_t oldSndMax = state->snd_max;
-                        uint32_t sentBytes = conn->sendSegment(state->snd_mss);
-                        if (sentBytes == 0) // no data left after the forward of snd_nxt
-                            break;
-                        state->pipe += sentBytes;
-                        state->limitedTransmitBytes += state->snd_max - oldSndMax;
-                        conn->emit(unackedSignal, state->snd_max - state->snd_una);
-                    }
-                    else
-                        break;
-                }
+                limitedTransmitByPipe();
 
                 //"
                 // (3.4) Terminate processing of this ACK.
@@ -400,7 +503,7 @@ void Rfc6675Recovery::receivedDuplicateAck()
         // recovery); without it a pure-SACK recovery leaves cwnd frozen below pipe after
         // the entry retransmit and stalls into an RTO. sndUnaAdvanced=false.
         if (state->prrEnabled)
-            prrCwndReduction((int)prrNewlyDelivered(), 0, false /* snd_una not advanced */);
+            prrCwndReduction((int)prrNewlyDelivered(), (int)prrNewlyLost(), false /* snd_una not advanced */);
 
         stepA();
         stepB();
@@ -440,6 +543,9 @@ bool Rfc6675Recovery::processSACKOption(const Ptr<const TcpHeader>& tcpHeader, c
 
     if (n > 0) { // sacks present?
         EV_INFO << n << " SACK(s) received:\n";
+        // the send time of the most recently sent segment that this ACK SACKs first, for the
+        // minimum RTT (Linux tcp_sacktag_one(): last_sackt)
+        simtime_t latestSendTime = -1;
         for (uint i = 0; i < n; i++) {
             Sack tmp;
             tmp.setStart(option.getSackItem(i).getStart());
@@ -517,7 +623,12 @@ bool Rfc6675Recovery::processSACKOption(const Ptr<const TcpHeader>& tcpHeader, c
             }
 
             if (seqGreater(tmp.getEnd(), tcpHeader->getAckNo()) && seqGreater(tmp.getEnd(), state->snd_una)) {
+                simtime_t sendTime = conn->getRexmitQueue()->getLatestSendTimeOfOriginals(tmp.getStart(), tmp.getEnd(), false);
+                if (sendTime > latestSendTime)
+                    latestSendTime = sendTime;
                 uint32_t newlySackedLow = conn->getRexmitQueueForUpdate()->setSackedBit(tmp.getStart(), tmp.getEnd());
+                if (newlySackedLow != 0)
+                    state->newSackInSegment = true; // a duplicate acknowledgment of RFC 6675 section 2
                 // Reordering detection (Linux tcp_sacktag_one/tcp_check_sack_reordering):
                 // a never-retransmitted range newly SACKed BELOW the FACK of an earlier
                 // ACK proves the network delivered it out of order -- data above it
@@ -543,8 +654,13 @@ bool Rfc6675Recovery::processSACKOption(const Ptr<const TcpHeader>& tcpHeader, c
         // SACK, which both defeats the reordering-window timer (already-lost regions
         // are skipped as candidates) and over-counts small (sub-MSS) SACKed regions
         // against a segment threshold.
-        if (state->lossDetectionMode != 1)
+        if (state->lossDetectionMode != 1) {
+            uint32_t lostBefore = conn->getRexmitQueue()->getLost();
             conn->getRexmitQueueForUpdate()->updateLost();
+            uint32_t lostAfter = conn->getRexmitQueue()->getLost();
+            if (lostAfter > lostBefore)
+                state->markedLostBytes += lostAfter - lostBefore;
+        }
 
         state->rcv_sacks += n; // total counter, no current number
 
@@ -570,6 +686,13 @@ bool Rfc6675Recovery::processSACKOption(const Ptr<const TcpHeader>& tcpHeader, c
         // RACK time-based loss detection runs on every ACK carrying new SACK info
         if (state->lossDetectionMode == 1)
             rackDetectAndMarkLost();
+
+        // RFC 8985 section 6.2 step 1: the RTT of the send time of the most recently sent
+        // segment that this ACK SACKs first feeds the minimum RTT, after RACK has taken its
+        // reference with the minimum of before this ACK, as Linux tcp_rack_advance() in
+        // tcp_sacktag_one() and then tcp_ack_update_rtt() (BD-81)
+        if (latestSendTime >= SIMTIME_ZERO)
+            conn->updateMinRtt(simTime() - latestSendTime);
     }
     return true;
 }
@@ -653,7 +776,7 @@ uint32_t Rfc6675Recovery::rackDetectAndMarkLost(bool fromReoTimer)
         return 0;
 
     // (2) reordering window (Linux tcp_rack_reo_wnd): the default is a min_rtt/4
-    // settling delay (capped at srtt/8) to tolerate mild reordering. Only when
+    // settling delay (capped at SRTT) to tolerate mild reordering. Only when
     // reordering has NEVER been observed on the connection may RACK be aggressive
     // (reo_wnd = 0) -- and then only during recovery, or once DupThresh-worth of
     // segments are already SACKed (the classic dupthresh entry point). The
@@ -677,8 +800,11 @@ uint32_t Rfc6675Recovery::rackDetectAndMarkLost(bool fromReoTimer)
         // time SACKs arrive -- approximate that with this ACK's own RACK RTT.
         simtime_t minRtt = state->minRtt > 0 ? state->minRtt : state->rackRtt;
         reoWnd = minRtt / 4;
-        if (state->srtt > 0 && state->srtt / 8 < reoWnd)
-            reoWnd = state->srtt / 8;
+        // RFC 8985 section 6.2 step 4: min(RACK.reo_wnd_mult * RACK.min_RTT / 4, SRTT).
+        // Linux tcp_rack_reo_wnd() writes the bound as tp->srtt_us >> 3, because srtt_us
+        // holds 8 * SRTT (tcp_rtt_estimator()); the bound is SRTT, not SRTT / 8.
+        if (state->srtt > 0 && state->srtt < reoWnd)
+            reoWnd = state->srtt;
     }
 
     // (3) mark as lost any earlier-sent, still-unacked segment for which at least
@@ -732,18 +858,39 @@ uint32_t Rfc6675Recovery::rackDetectAndMarkLost(bool fromReoTimer)
     }
     if (lostBytes > 0)
         EV_INFO << "RACK: marked " << lostBytes << " bytes lost by time (RACK.rtt=" << state->rackRtt << ")\n";
+    state->markedLostBytes += lostBytes;
+    if (lostBytes > 0)
+        lossMarkedSinceStepC = true;
+    // In the recovery of a timeout that came during a fast recovery, RFC 6675 section 5.1
+    // blocks a new recovery until the RecoveryPoint of the timeout. With RACK, RFC 6675 is
+    // not used (RFC 8985 section 9.2): a lost retransmission, or a mark of the reordering
+    // timer, starts a fast recovery with a reduction (RFC 5681 section 4.3; RFC 8985
+    // section 9.3), as Linux leaves its state Loss for Recovery at FLAG_LOST_RETRANS and
+    // at the reordering timer (tcp_fastretrans_alert(), tcp_rack_reo_timeout()). DupThresh
+    // keeps the block (BD-84).
+    if (state->recoveryAfterRtoBlocked && state->lossDetectionMode == 1
+            && (!toClearRexmit.empty() || (fromReoTimer && lostBytes > 0))) {
+        EV_INFO << "RACK: a loss in the recovery of the timeout ends the block of a new recovery\n";
+        state->recoveryAfterRtoBlocked = false;
+    }
 
     // Arm the RACK reordering timer for the earliest deadline that has not matured
     // yet (Linux ICSK_TIME_REO_TIMEOUT): dupacks stop arriving once the receiver has
     // ACKed everything it got, so without this timer a deadline maturing between ACKs
     // -- e.g. on a tail flight -- would only ever be noticed by the much later RTO.
-    // When the ACK path itself marks segments lost, arm at ZERO delay instead: the
-    // marking happens during SACK processing, BEFORE the cumulative ACK advances
-    // snd_una, so recovery entry must be deferred past the current event (Linux runs
-    // tcp_fastretrans_alert after tcp_clean_rtx_queue for the same reason). The
-    // timer handler re-runs detection and acts on the standing lost marks. From the
+    // The marking of the ACK path happens during SACK processing, BEFORE the
+    // cumulative ACK advances snd_una, so the recovery must not start here (Linux runs
+    // tcp_fastretrans_alert after tcp_clean_rtx_queue for the same reason). The ACK
+    // starts it later in its own processing, after snd_una advanced and before any new
+    // data goes out: an ACK of new data in startRecoveryOnLoss(), a duplicate ACK in
+    // receivedDuplicateAck() (BD-71). An ACK that neither of them sees, such as a data
+    // segment of the peer at SND.UNA, still needs the timer, so the ACK path arms it at
+    // ZERO delay: the timer handler re-runs detection and acts on the standing lost
+    // marks, and when the ACK has started the recovery already, it only re-arms the
+    // timer for the next deadline and runs step (C), which PRR has bounded. From the
     // timer handler itself the caller acts directly, so only the not-yet-matured
     // deadline (if any) is re-armed there.
+    rackLossMarkedByAck = lostBytes > 0 && !fromReoTimer;
     simtime_t armDelay = minRemaining != SIMTIME_MAX ? minRemaining : simtime_t(-1);
     if (lostBytes > 0 && !fromReoTimer)
         armDelay = SIMTIME_ZERO;
@@ -752,11 +899,87 @@ uint32_t Rfc6675Recovery::rackDetectAndMarkLost(bool fromReoTimer)
     return lostBytes;
 }
 
+void Rfc6675Recovery::rackAdvanceOnCumulativeAck(uint32_t fromSeq, uint32_t toSeq)
+{
+    // RFC 8985 section 6.2 step 2: "for each Segment newly acknowledged, cumulatively
+    // or selectively, in ascending order of Segment.xmit_ts" update RACK.rtt, and
+    // RACK.xmit_ts and RACK.end_seq for the most recently sent one.
+    // rackDetectAndMarkLost() takes the selectively acknowledged ones; these are the
+    // cumulatively acknowledged ones, as Linux tcp_clean_rtx_queue() calls
+    // tcp_rack_advance() for each fully acknowledged segment that no SACK tagged before
+    // (TCPCB_SACKED_ACKED, which the RTO keeps: everSacked). Without them a partial ACK
+    // without SACK blocks advanced nothing, and a lost tail behind it waited for the
+    // retransmission timeout (BD-75).
+    if (state->lossDetectionMode != 1 || !state->sack_enabled)
+        return;
+    auto rexmitQueue = conn->getRexmitQueue();
+    if (rexmitQueue == nullptr)
+        return;
+    for (const auto& region : rexmitQueue->rexmitQueue) {
+        if (!seqLE(region.endSeqNum, toSeq))
+            break; // a part of a segment is not acknowledged (Linux tcp_tso_acked())
+        if (seqLess(region.beginSeqNum, fromSeq) || region.everSacked)
+            continue;
+        bool retransmitted = region.transmitCount > 1;
+        // Linux tcp_skb_spurious_retrans(): the ACK echoes a timestamp older than the
+        // last transmission, so it acknowledges an earlier one (RFC 8985 step 2, first
+        // condition)
+        if (retransmitted && state->ts_enabled && state->lastRcvdTSecr != 0
+            && seqLess(state->lastRcvdTSecr, TcpConnection::convertSimtimeToTS(region.lastSentTime)))
+            continue;
+        // Linux tcp_rack_advance(): a retransmission acknowledged in less than the
+        // minimum RTT is ambiguous (RFC 8985 step 2, second condition)
+        simtime_t xmit = region.lastSentTime;
+        simtime_t rtt = simTime() - xmit;
+        if (retransmitted && state->minRtt > 0 && rtt < state->minRtt)
+            continue;
+        // RACK.rtt takes the RTT of the last segment processed, in the order of Linux
+        // 7.1.3: tcp_ack() tags the SACKed segments (tcp_sacktag_write_queue(), here
+        // rackDetectAndMarkLost() at the SACK option) before tcp_clean_rtx_queue() takes
+        // the cumulatively acknowledged ones in sequence order. RFC 8985 step 2 takes the
+        // segments in ascending order of Segment.xmit_ts, so its RACK.rtt is that of the
+        // most recently sent one. The two differ when the segment processed last was sent
+        // before another segment of this ACK, for example a segment whose ACK the receiver
+        // delayed: then RACK.rtt is longer here, and RACK waits longer before it marks.
+        state->rackRtt = rtt;
+        rackAdvancedByCumulativeAck = true;
+        if (xmit > state->rackXmitTime
+            || (xmit == state->rackXmitTime && seqGreater(region.endSeqNum, state->rackEndSeq)))
+        {
+            state->rackXmitTime = xmit;
+            state->rackEndSeq = region.endSeqNum;
+        }
+    }
+}
+
+void Rfc6675Recovery::rackDetectAfterCumulativeAck()
+{
+    // Linux runs tcp_rack_mark_lost() in tcp_fastretrans_alert(), after
+    // tcp_clean_rtx_queue() and before tcp_cong_control() and the sending, when the ACK
+    // advanced the reference (tp->rack.advanced): RFC 8985 section 6.2 step 5 after
+    // step 2 for the cumulatively acknowledged segments. The detection of the SACK
+    // option ran before SND.UNA moved, so a loss that it marked stays marked.
+    if (!rackAdvancedByCumulativeAck)
+        return;
+    rackAdvancedByCumulativeAck = false;
+    bool markedBySackOption = rackLossMarkedByAck;
+    rackDetectAndMarkLost(false);
+    rackLossMarkedByAck = rackLossMarkedByAck || markedBySackOption;
+}
+
 uint32_t Rfc6675Recovery::prrNewlyDelivered() const
 {
     // bytes newly cumulatively-acked + selectively-acked by the ACK being processed
     // (snapshot taken at the top of process_RCV_SEGMENT)
     return (uint32_t)(state->deliveredBytes - state->prrDeliveredMark);
+}
+
+uint32_t Rfc6675Recovery::prrNewlyLost() const
+{
+    // bytes that the loss detection marked lost at the ACK being processed, lost
+    // retransmissions too, as Linux rs->losses (tp->lost counts both); a snapshot taken
+    // at the top of process_RCV_SEGMENT, as for prrNewlyDelivered()
+    return (uint32_t)(state->markedLostBytes - state->prrMarkedLostMark);
 }
 
 void Rfc6675Recovery::prrCwndReduction(int newlyAckedSacked, int newlyLost, bool sndUnaAdvanced)
@@ -774,12 +997,28 @@ void Rfc6675Recovery::prrCwndReduction(int newlyAckedSacked, int newlyLost, bool
 
     int sndcnt;
     if (delta < 0) {
-        // proportional phase: bound sending to the reduction slope
+        // proportional phase: bound sending to the reduction slope. The quota
+        // CEIL(prr_delivered * ssthresh / RecoverFS) of RFC 6937 section 3 is
+        // counted in whole segments, as Linux counts it in packets
+        // (tcp_cwnd_reduction(): div_u64(ssthresh * prr_delivered + prior_cwnd - 1,
+        // prior_cwnd) rounds a part of a packet up to one packet), and as section 8
+        // of RFC 6937 allows. In bytes the quota beyond prr_out can be a part of a
+        // segment, which step (C) cannot send: the ACK then sends nothing, and when it
+        // is the last ACK of the flight the connection waits for its retransmission
+        // timeout (BD-78). The segment is the one that step (C) sends.
+        uint32_t segmentSize = state->snd_effmss > 0 ? state->snd_effmss : state->snd_mss;
         uint64_t dividend = (uint64_t)state->ssthresh * state->prrDelivered + state->priorCwnd - 1;
-        sndcnt = (int)(dividend / state->priorCwnd) - (int)state->prrOut;
+        uint64_t quota = dividend / state->priorCwnd;
+        if (segmentSize > 0)
+            quota = (quota + segmentSize - 1) / segmentSize * segmentSize;
+        sndcnt = (int)quota - (int)state->prrOut;
     }
     else {
-        // slow-start-reduction-bound phase
+        // slow-start-reduction-bound phase. RFC 9937 section 6.2 (which obsoletes RFC
+        // 6937) adds one segment only for a SafeACK: "SND.UNA advances and no further loss
+        // indicated", as Linux tcp_cwnd_reduction() does with FLAG_SND_UNA_ADVANCED and no
+        // newly_lost (rs->losses). An ACK that marks a loss sends by the conservative bound
+        // alone (PRR-CRB). The callers passed no newly lost data before (BD-83).
         sndcnt = std::max((int)state->prrDelivered - (int)state->prrOut, newlyAckedSacked);
         if (sndUnaAdvanced && newlyLost == 0)
             sndcnt += (int)state->snd_mss;
@@ -979,6 +1218,7 @@ void Rfc6675Recovery::checkSackReordering(uint32_t lowSeq)
 
 void Rfc6675Recovery::reoTimeout()
 {
+    rackLossMarkedByAck = false;
     // RACK marked further bytes lost while no ACK was arriving. If we are not yet
     // recovering, this is the fast-retransmit trigger RACK exists to provide;
     // otherwise just push out whatever the scoreboard now says is missing.
@@ -986,8 +1226,64 @@ void Rfc6675Recovery::reoTimeout()
         if (!isRecoveryBlockedAfterRto()) // RFC 6675 section 5.1, as in receivedDuplicateAck()
             step4();
     }
-    else
+    else if (lossMarkedSinceStepC) {
+        // In a recovery, the marks of the timer leave the pipe: the pipe of the last ACK
+        // still counted them, so step (C) sent nothing, and the marked segments waited
+        // for the next ACK (BD-86). The pipe is the data "not ... determined to have been
+        // dropped" (RFC 6675 section 4, step (4.4)); with RACK RFC 9937 section 6.2
+        // subtracts "bytes marked lost". As Linux tcp_rack_reo_timeout(), which sends by
+        // tcp_packets_in_flight() of now only when the timer changed it, the timer sends
+        // only for a loss that no step (C) has seen: a mark of the timer, or a mark of an
+        // ACK that the recovery did not process, which armed the timer at zero delay.
+        setPipe();
         stepC();
+    }
+}
+
+bool Rfc6675Recovery::startRecoveryOnLoss()
+{
+    // BD-71: an ACK of new data that shows a loss starts the recovery in its own
+    // processing, after SND.UNA advanced and before the window grows and new data goes
+    // out, as Linux tcp_ack() calls tcp_fastretrans_alert() (tcp_time_to_recover():
+    // a segment is marked lost) before tcp_cong_control() and the sending. RFC 6675
+    // section 2 counts such an ACK as a duplicate ACK when it carries new SACK
+    // information, and step (2) of section 5 goes to step (4) when IsLost (HighACK + 1)
+    // returns true. The loss is a segment that RACK marked lost at this ACK, the
+    // condition by which the ACK path arms the reordering timer at zero delay. A loss
+    // that the cumulative ACK shows counts too (BD-75).
+    rackDetectAfterCumulativeAck();
+    bool rackMarked = rackLossMarkedByAck;
+    rackLossMarkedByAck = false;
+    if (state->lossRecovery)
+        return false;
+    if (state->lossDetectionMode != 1) {
+        // With DupThresh, an ACK of new data with new SACK information is a duplicate ACK
+        // of RFC 6675 section 2, and DupAcks is 1 after it (BD-74): step (1) goes to step
+        // (4) when DupThresh is 1, step (2) when IsLost (HighACK + 1) returns true.
+        if (!state->newSackInSegment || !(state->reordering <= 1 || isLost(state->snd_una)))
+            return false;
+        // RFC 6675 section 5.1: no new recovery before the RecoveryPoint of an RTO
+        if (isRecoveryBlockedAfterRto())
+            return false;
+        EV_INFO << "The ACK of new data is a duplicate ACK that shows a loss: the loss recovery starts before new data is sent\n";
+        step4();
+        return true;
+    }
+    if (!rackMarked)
+        return false;
+    // The detection of the SACK option runs before SND.UNA moves, so it can mark a
+    // segment that this ACK acknowledges cumulatively. The loss is shown only if a
+    // marked segment stays after the ACK: Linux tcp_time_to_recover() asks for lost_out
+    // after tcp_clean_rtx_queue(), and the reordering timer asks the same
+    // (processRackReoTimeout()).
+    if (conn->getRexmitQueue()->getLost() == 0)
+        return false;
+    // RFC 6675 section 5.1: no new recovery before the RecoveryPoint of an RTO
+    if (isRecoveryBlockedAfterRto())
+        return false;
+    EV_INFO << "The ACK of new data shows a loss: the loss recovery starts before new data is sent\n";
+    step4();
+    return true;
 }
 
 bool Rfc6675Recovery::isRecoveryBlockedAfterRto()
@@ -999,6 +1295,8 @@ bool Rfc6675Recovery::isRecoveryBlockedAfterRto()
 
 void Rfc6675Recovery::segmentsAcked(uint32_t fromSeq, uint32_t toSeq)
 {
+    rackAdvanceOnCumulativeAck(fromSeq, toSeq);
+
     // F-RTO (RFC 5682 sec 3.1 step 3.b, cumulative side): the scoreboard for
     // [fromSeq, toSeq) is still intact here. If any part of the newly
     // cumulatively-acked range was transmitted exactly once -- i.e. is NOT one of
@@ -1029,13 +1327,24 @@ void Rfc6675Recovery::segmentsAcked(uint32_t fromSeq, uint32_t toSeq)
     // retransmits. The SACK blocks of this ACK do not count: the receiver can SACK
     // later data and acknowledge this segment in one ACK (RFC 8985 step 3 takes the
     // newly acknowledged segments in ascending order, Linux compares with prior_fack).
+    // The segment is the lowest cumulatively acknowledged one that was neither
+    // retransmitted nor SACKed (Linux tcp_clean_rtx_queue(): reord), also when a
+    // retransmitted segment lies below it: a hole that the retransmission filled does not
+    // hide a never-retransmitted segment above it that arrived late. RACK reads this
+    // reordering in its window at this ACK (BD-75).
     if (state->sack_enabled && seqLess(fromSeq, state->priorFack)) {
         auto rq = conn->getRexmitQueue();
-        if (rq != nullptr && rq->getQueueLength() > 0
-            && seqLE(rq->getBufferStartSeq(), fromSeq) && seqLess(fromSeq, rq->getBufferEndSeq())
-            && rq->getRegion(fromSeq).transmitCount <= 1)
-        {
-            checkSackReordering(fromSeq);
+        if (rq != nullptr && rq->getQueueLength() > 0) {
+            for (const auto& region : rq->rexmitQueue) {
+                if (!seqLE(region.endSeqNum, toSeq) || !seqLess(region.beginSeqNum, state->priorFack))
+                    break;
+                if (seqLess(region.beginSeqNum, fromSeq))
+                    continue;
+                if (region.transmitCount <= 1 && !region.everSacked) {
+                    checkSackReordering(region.beginSeqNum);
+                    break;
+                }
+            }
         }
     }
 
@@ -1111,7 +1420,14 @@ void Rfc6675Recovery::setPipe()
     // HighData = snd_max
 
     state->highRxt = conn->getRexmitQueue()->getHighestRexmittedSeqNum();
-    state->pipe = 0;
+    state->pipe = computePipe();
+    conn->emit(pipeSignal, state->pipe);
+}
+
+uint32_t Rfc6675Recovery::computePipe()
+{
+    uint32_t highRxt = conn->getRexmitQueue()->getHighestRexmittedSeqNum();
+    uint32_t pipe = 0;
     uint32_t length = 0;
 
     // RFC 6675, page 5:
@@ -1161,7 +1477,7 @@ void Rfc6675Recovery::setPipe()
             // in RACK mode, isLost() is the lost flag of the region of S1
             bool lost = state->lossDetectionMode == 1 ? region->lost : isLost(s1);
             if (lost == false)
-                state->pipe += length;
+                pipe += length;
 
             // RFC 6675, pages 5:
             //"
@@ -1175,12 +1491,12 @@ void Rfc6675Recovery::setPipe()
             //  Note that octets retransmitted without being considered lost are
             //  counted twice by the above mechanism.
             //"
-            if (seqLess(s1, state->highRxt))
-                state->pipe += length;
+            if (seqLess(s1, highRxt))
+                pipe += length;
         }
     }
 
-    conn->emit(pipeSignal, state->pipe);
+    return pipe;
 }
 
 bool Rfc6675Recovery::nextSeg(uint32_t& seqNum)
@@ -1229,9 +1545,13 @@ bool Rfc6675Recovery::nextSeg(uint32_t& seqNum)
     // highest retransmission whose rexmitted flag RACK just cleared (its first
     // retransmit died).
     // Rule (1.a)'s "S2 greater than HighRxt" would hide it forever.
+    // Nor has the walk the bound of rule (1.b), the highest SACKed octet: RACK marks by
+    // the time of the most recently delivered segment, which can be a retransmission
+    // that a cumulative ACK acknowledged, so a lost tail can lie above every SACK block,
+    // and Linux retransmits it as any other LOST segment (BD-75).
     if (state->lossDetectionMode == 1) {
         for (const auto& region : conn->getRexmitQueue()->rexmitQueue) {
-            if (!seqLess(region.beginSeqNum, highestSackedSeqNum))
+            if (!seqLess(region.beginSeqNum, state->snd_max))
                 break;
             if (!region.sacked && region.lost && !region.rexmitted) {
                 seqNum = region.beginSeqNum;
