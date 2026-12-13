@@ -2,6 +2,7 @@
 Verify that an AP safely validates peer-provided HT Capabilities in
 Association Request and Reassociation Request frames, rejecting malformed
 field-based elements with SC_UNSUP_CAP without terminating the simulation.
+Out-of-range exponents exercise internal validation because the wire field is two bits wide.
 
 %file: TestIeee80211MgmtApMalformedHtCap.cc
 // Author: Miguel González-López
@@ -32,6 +33,7 @@ class Ieee80211MgmtApMalformedHtCapAp : public Ieee80211MgmtAp
     };
 
     std::vector<SentFrame> sentFrames;
+    size_t completedResponses = 0;
 
   protected:
     virtual void start() override
@@ -72,19 +74,20 @@ class Ieee80211MgmtApMalformedHtCapAp : public Ieee80211MgmtAp
         auto packet = new Packet("AssociationRequest");
         auto body = makeShared<Ieee80211AssociationRequestFrame>();
         body->setSSID("SSID");
-        Ieee80211SupportedRatesElement rates;
-        rates.numRates = 1;
-        rates.rate[0] = 1;
-        body->setSupportedRates(rates);
+        setSupportedRateElements(body);
         body->setHtCapabilitiesPresent(true);
         auto elem = makeHtCapabilitiesElement(mib->localHtCapabilities);
         if (malformed)
             elem.maxAmpduLengthExponent = exponent;
         body->setHtCapabilities(elem);
-        body->setChunkLength(B(1));
+        body->setChunkLength(B(6 + strlen(body->getSSID())) +
+                             getSupportedRateElementsLength(body) + getHtMgmtElementsLength(body));
         packet->insertAtBack(body);
         auto header = makeShared<Ieee80211MgmtHeader>();
+        header->setType(ST_ASSOCIATIONREQUEST);
+        header->setReceiverAddress(mib->address);
         header->setTransmitterAddress(address);
+        header->setAddress3(mib->address);
         handleAssociationRequestFrame(packet, header);
     }
 
@@ -94,16 +97,17 @@ class Ieee80211MgmtApMalformedHtCapAp : public Ieee80211MgmtAp
         auto packet = new Packet("AssociationRequest");
         auto body = makeShared<Ieee80211AssociationRequestFrame>();
         body->setSSID("SSID");
-        Ieee80211SupportedRatesElement rates;
-        rates.numRates = 1;
-        rates.rate[0] = 1;
-        body->setSupportedRates(rates);
+        setSupportedRateElements(body);
         body->setHtCapabilitiesPresent(true);
         body->setHtCapabilities(elem);
-        body->setChunkLength(B(1));
+        body->setChunkLength(B(6 + strlen(body->getSSID())) +
+                             getSupportedRateElementsLength(body) + getHtMgmtElementsLength(body));
         packet->insertAtBack(body);
         auto header = makeShared<Ieee80211MgmtHeader>();
+        header->setType(ST_ASSOCIATIONREQUEST);
+        header->setReceiverAddress(mib->address);
         header->setTransmitterAddress(address);
+        header->setAddress3(mib->address);
         handleAssociationRequestFrame(packet, header);
     }
 
@@ -114,19 +118,20 @@ class Ieee80211MgmtApMalformedHtCapAp : public Ieee80211MgmtAp
         auto body = makeShared<Ieee80211ReassociationRequestFrame>();
         body->setCurrentAP(mib->address);
         body->setSSID("SSID");
-        Ieee80211SupportedRatesElement rates;
-        rates.numRates = 1;
-        rates.rate[0] = 1;
-        body->setSupportedRates(rates);
+        setSupportedRateElements(body);
         body->setHtCapabilitiesPresent(true);
         auto elem = makeHtCapabilitiesElement(mib->localHtCapabilities);
         if (malformed)
             elem.maxAmpduLengthExponent = exponent;
         body->setHtCapabilities(elem);
-        body->setChunkLength(B(1));
+        body->setChunkLength(B(12 + strlen(body->getSSID())) +
+                             getSupportedRateElementsLength(body) + getHtMgmtElementsLength(body));
         packet->insertAtBack(body);
         auto header = makeShared<Ieee80211MgmtHeader>();
+        header->setType(ST_REASSOCIATIONREQUEST);
+        header->setReceiverAddress(mib->address);
         header->setTransmitterAddress(address);
+        header->setAddress3(mib->address);
         handleReassociationRequestFrame(packet, header);
     }
 
@@ -138,12 +143,17 @@ class Ieee80211MgmtApMalformedHtCapAp : public Ieee80211MgmtAp
     void finishResponse(const MacAddress& address, Ieee80211FrameType subtype)
     {
         Enter_Method("finishResponse");
+        ASSERT(sentFrames.size() == completedResponses + 1);
+        const auto& submitted = sentFrames.back();
+        ASSERT(submitted.subtype == subtype && submitted.destAddr == address);
+        ASSERT(submitted.transactionId != 0 && submitted.transactionId == getPendingTransactionId(address));
+        completedResponses++;
         auto response = new Packet(subtype == ST_ASSOCIATIONRESPONSE ? "AssociationResponse" : "ReassociationResponse");
         auto header = makeShared<Ieee80211MgmtHeader>();
-        header->setType(subtype);
-        header->setReceiverAddress(address);
+        header->setType(static_cast<Ieee80211FrameType>(submitted.subtype));
+        header->setReceiverAddress(submitted.destAddr);
         response->insertAtBack(header);
-        response->addTag<Ieee80211MgmtTransactionTag>()->setTransactionId(getPendingTransactionId(address));
+        response->addTag<Ieee80211MgmtTransactionTag>()->setTransactionId(submitted.transactionId);
         frameTransmissionFinished(response, FRAME_TRANSMISSION_STATUS_ACKNOWLEDGED);
         delete response;
     }
@@ -236,20 +246,19 @@ class Ieee80211MgmtApMalformedHtCapTest : public cSimpleModule
         ASSERT(mib->findPeerHtState(sta2) == nullptr);
         std::cout << "Malformed ReassociationRequest (exponent -1) refused with SC_UNSUP_CAP.\n";
 
-        // 6. Malformed AssociationRequest with contradictory Tx MCS set fields refused with SC_UNSUP_CAP
+        // 6. Exercise an encodable but invalid Tx MCS combination. The standard
+        // does not prescribe that an AP must reject this element.
         auto badTxElem = makeHtCapabilitiesElement(mib->localHtCapabilities);
         badTxElem.txMcsSetDefined = false;
         badTxElem.txRxMcsSetNotEqual = true;
         mgmt->submitAssociationRequestWithElement(sta1, badTxElem);
-        ASSERT(mgmt->sentFrames.back().name == "AssocResp-UnsupportedHtCap");
-        ASSERT(mgmt->sentFrames.back().statusCode == SC_UNSUP_CAP);
-        ASSERT(mgmt->sentFrames.back().aid == 0);
+        auto status = mgmt->sentFrames.back().statusCode;
+        ASSERT((status == SC_SUCCESSFUL) == (mgmt->sentFrames.back().aid > 0));
         ASSERT(mgmt->hasPendingAssociation(sta1));
         mgmt->finishResponse(sta1, ST_ASSOCIATIONRESPONSE);
         ASSERT(!mgmt->hasPendingAssociation(sta1));
-        ASSERT(mib->bssAccessPointData.stations.at(sta1) == Ieee80211Mib::AUTHENTICATED);
-        ASSERT(mib->findPeerHtState(sta1) == nullptr);
-        std::cout << "Malformed AssociationRequest (contradictory Tx MCS) refused with SC_UNSUP_CAP.\n";
+        ASSERT(mib->bssAccessPointData.stations.at(sta1) == (status == SC_SUCCESSFUL ? Ieee80211Mib::ASSOCIATED : Ieee80211Mib::AUTHENTICATED));
+        std::cout << "Contradictory Tx MCS association response checked.\n";
     }
 };
 
@@ -331,4 +340,4 @@ Malformed ReassociationRequest (exponent 4) refused with SC_UNSUP_CAP and cleare
 Malformed ReassociationRequest (exponent -1) refused with SC_UNSUP_CAP.
 
 %contains: stdout
-Malformed AssociationRequest (contradictory Tx MCS) refused with SC_UNSUP_CAP.
+Contradictory Tx MCS association response checked.

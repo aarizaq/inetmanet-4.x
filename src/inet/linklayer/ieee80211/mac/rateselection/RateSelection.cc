@@ -105,26 +105,29 @@ const IIeee80211Mode *RateSelection::getMode(Packet *packet, const Ptr<const Iee
 //
 const IIeee80211Mode *RateSelection::computeResponseAckFrameMode(Packet *packet, const Ptr<const Ieee80211DataOrMgmtHeader>& dataOrMgmtHeader, ResponseQueryRole role)
 {
-    if (responseAckFrameMode)
-        return getPeerCompatibleResponseMode(dataOrMgmtHeader, responseAckFrameMode, role);
-    else {
-        auto mode = getMode(packet, dataOrMgmtHeader);
-        ASSERT(modeSet->containsMode(mode));
-        auto responseMode = modeSet->getIsMandatory(mode) ? mode : modeSet->getSlowerMandatoryMode(mode); // TODO BSSBasicRateSet
-        return getPeerCompatibleResponseMode(dataOrMgmtHeader, responseMode, role);
-    }
+    return computeAckCtsResponseMode(packet, dataOrMgmtHeader, responseAckFrameMode, false, role);
 }
 
 const IIeee80211Mode *RateSelection::computeResponseCtsFrameMode(Packet *packet, const Ptr<const Ieee80211RtsFrame>& rtsFrame, ResponseQueryRole role)
 {
-    if (responseCtsFrameMode)
-        return getPeerCompatibleResponseMode(rtsFrame, responseCtsFrameMode, role);
-    else {
-        auto mode = getMode(packet, rtsFrame);
-        ASSERT(modeSet->containsMode(mode));
-        auto responseMode = modeSet->getIsMandatory(mode) ? mode : modeSet->getSlowerMandatoryMode(mode); // TODO BSSBasicRateSet
-        return getPeerCompatibleResponseMode(rtsFrame, responseMode, role);
-    }
+    return computeAckCtsResponseMode(packet, rtsFrame, responseCtsFrameMode, true, role);
+}
+
+const IIeee80211Mode *RateSelection::computeAckCtsResponseMode(Packet *packet,
+        const Ptr<const Ieee80211TwoAddressHeader>& header, const IIeee80211Mode *configuredMode,
+        bool cts, ResponseQueryRole role)
+{
+    // Generic PHYs can omit the mode tags on reception. A fixed mode
+    // also makes the sender's prediction match the configured response.
+    if (configuredMode && (par("useFixedResponseModes").boolValue() ||
+            (!packet->findTag<Ieee80211ModeReq>() && !packet->findTag<Ieee80211ModeInd>())))
+        return getPeerCompatibleResponseMode(header, configuredMode, role);
+    auto mode = getMode(packet, header);
+    // The non-compliant OFDM PHY supplies an unnamed mode outside the catalog.
+    if (configuredMode && !*mode->getName() && !modeSet->containsMode(mode))
+        return getPeerCompatibleResponseMode(header, configuredMode, role);
+    auto peer = role == ResponseQueryRole::PREDICT ? header->getReceiverAddress() : header->getTransmitterAddress();
+    return selectAckCtsResponseMode(modeSet, mib, mode, configuredMode, cts, peer, role);
 }
 
 // 802.11-1999 Std.
@@ -174,6 +177,11 @@ const IIeee80211Mode *RateSelection::computeDataOrMgmtFrameMode(const Ptr<const 
 //
 const IIeee80211Mode *RateSelection::computeControlFrameMode(const Ptr<const Ieee80211MacHeader>& header)
 {
+    auto modulation = fastestMandatoryMode->getModulationClass();
+    if (dynamicPtrCast<const Ieee80211RtsFrame>(header) &&
+            (modulation == IIeee80211Mode::ModulationClass::HT || modulation == IIeee80211Mode::ModulationClass::VHT))
+        return selectAckCtsResponseMode(modeSet, mib, fastestMandatoryMode, nullptr, false,
+                header->getReceiverAddress(), ResponseQueryRole::PREDICT);
     // TODO BSSBasicRateSet
     return getPeerCompatibleMode(header->getReceiverAddress(), fastestMandatoryMode);
 }
@@ -232,9 +240,18 @@ const IIeee80211Mode *RateSelection::getPeerCompatibleResponseMode(const Ptr<con
 
 const IIeee80211Mode *RateSelection::getPeerCompatibleMode(const MacAddress& peerAddress, const IIeee80211Mode *mode) const
 {
-    if (mode == nullptr || peerAddress.isMulticast() || !mib || mode->getHtMcsIndex() < 0)
+    if (mode == nullptr || peerAddress.isMulticast() || !mib)
         return mode;
-    return selectPeerCompatibleMode(modeSet, mib->findPeerHtState(peerAddress), mode, peerAddress);
+    if (mode->getHtMcsIndex() < 0) {
+        auto modulation = mode->getModulationClass();
+        if (modulation == IIeee80211Mode::ModulationClass::DSSS_HRDSSS ||
+                modulation == IIeee80211Mode::ModulationClass::OFDM ||
+                modulation == IIeee80211Mode::ModulationClass::ERP_OFDM)
+            return selectPeerLegacyMode(modeSet, mib, mode, peerAddress);
+        return mode;
+    }
+    auto selected = selectPeerCompatibleMode(modeSet, mib->findPeerHtState(peerAddress), mode, peerAddress);
+    return selected->getHtMcsIndex() < 0 ? selectPeerLegacyMode(modeSet, mib, selected, peerAddress) : selected;
 }
 
 } // namespace ieee80211

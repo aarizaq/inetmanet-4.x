@@ -10,6 +10,8 @@ Hold channel access beyond the default deadline.
 #include "inet/linklayer/ieee80211/mac/coordinationfunction/Hcf.h"
 #include "inet/linklayer/ieee80211/mac/Rx.h"
 #include "inet/linklayer/ieee80211/mac/Ieee80211Mac.h"
+#include "inet/linklayer/ieee80211/mib/Ieee80211Mib.h"
+#include "inet/physicallayer/wireless/ieee80211/packetlevel/Ieee80211Transmitter.h"
 
 namespace inet::ieee80211 {
 class LifetimeHcf : public Hcf {
@@ -111,15 +113,31 @@ class EdcaDataLifetimeTest : public cSimpleModule, public cListener {
         auto frames = edcaf->getInProgressFrames();
         hcf->subscribe(packetDroppedSignal, this);
         int scenario = par("scenario");
+        if (scenario == 5 || scenario == 7) {
+            auto mib = check_and_cast<Ieee80211Mib *>(mac->getModuleByPath(mac->par("mibModule")));
+            auto radio = check_and_cast<physicallayer::IRadio *>(mac->gate("lowerLayerOut")->getNextGate()->getOwnerModule());
+            auto transmitter = check_and_cast<const physicallayer::Ieee80211Transmitter *>(radio->getTransmitter());
+            auto channel = transmitter->getChannel();
+            mib->setPrimaryChannel(channel->getChannelNumber(), channel->getBand());
+            mib->setPeerHtCapabilities(MacAddress("02:00:00:00:00:02"), mib->localHtCapabilities, mib->getHtOperation());
+        }
         for (int ac = 0; ac < AC_NUMCATEGORIES; ac++) {
             auto configured = edca->getEdcaf(static_cast<AccessCategory>(ac))->par("msduLifetime").doubleValue();
-            auto expected = scenario == 2 ? SimTime(1) : scenario == 3 ? SimTime(100) :
-                scenario == 15 ? SimTime(2, SIMTIME_MS) :
-                (scenario >= 8 && scenario <= 10) || scenario == 14 ? SimTime(100, SIMTIME_US) :
+            auto expected = scenario == 2 ? SimTime(999424, SIMTIME_US) : scenario == 3 ? SimTime(51200, SIMTIME_MS) :
+                scenario == 15 ? SimTime(2048, SIMTIME_US) :
+                (scenario >= 8 && scenario <= 10) || scenario == 14 ? SimTime(1024, SIMTIME_US) :
                 SimTime(512, SIMTIME_MS);
             ASSERT(SimTime(configured) == expected);
         }
         auto receiverMac = getParentModule()->getSubmodule("receiver")->getSubmodule("wlan", 0)->getSubmodule("mac");
+        if (scenario == 5 || scenario == 7) {
+            auto senderMib = check_and_cast<Ieee80211Mib *>(mac->getParentModule()->getSubmodule("mib"));
+            auto receiverMib = check_and_cast<Ieee80211Mib *>(receiverMac->getParentModule()->getSubmodule("mib"));
+            Ieee80211HtOperation operation;
+            operation.primaryChannel = 0;
+            senderMib->setPeerHtCapabilities(receiverMib->address, receiverMib->localHtCapabilities, operation);
+            ASSERT(senderMib->findPeerHtState(receiverMib->address)->valid);
+        }
         auto receiverEdca = check_and_cast<Edca *>(receiverMac->getSubmodule("hcf")->getSubmodule("edca"));
         for (int ac = 0; ac < AC_NUMCATEGORIES; ac++)
             ASSERT(SimTime(receiverEdca->getEdcaf(static_cast<AccessCategory>(ac))->par("msduLifetime").doubleValue()) ==
@@ -222,24 +240,15 @@ class EdcaDataLifetimeTest : public cSimpleModule, public cListener {
             auto selected = frames->getFrameToTransmit();
             auto header = selected->peekAtFront<Ieee80211DataHeader>();
             auto recovery = edcaf->getRecoveryProcedure();
+            Packet retryProbe(*selected);
             recovery->rtsFrameTransmissionFailed(header);
+            ASSERT(recovery->getRetryCount(&retryProbe, header) == 1);
             recovery->dataFrameTransmissionFailed(selected, header);
-            ASSERT(recovery->getRetryCount(selected, header) == 1);
+            ASSERT(recovery->getRetryCount(&retryProbe, header) == 2);
             wait(SimTime(513, SIMTIME_MS));
             ASSERT(handler->getNumFrames() == 0);
             ASSERT(frames->getLength() == 0);
-            for (int length : {10, 300}) {
-                Packet probe("resolved-retry-state", header);
-                probe.insertAtBack(makeShared<ByteCountChunk>(B(length)));
-                bool absent = false;
-                try {
-                    recovery->getRetryCount(&probe, header);
-                }
-                catch (const cRuntimeError& error) {
-                    absent = std::string(error.what()).find("retry counter entry doesn't exist") != std::string::npos;
-                }
-                ASSERT(absent);
-            }
+            ASSERT(recovery->getRetryCountOrZero(&retryProbe, header) == 0);
         }
         else if (scenario == 17) {
             accept("due-before-arrival");
@@ -266,6 +275,9 @@ class EdcaDataLifetimeTest : public cSimpleModule, public cListener {
         }
         else {
             accept("exchange", scenario == 9 || scenario == 15 ? "02:00:00:00:00:03" : "02:00:00:00:00:02");
+            // Leave 100 us of the one-TU lifetime when contention starts.
+            if ((scenario >= 8 && scenario <= 10) || scenario == 14)
+                wait(SimTime(924, SIMTIME_US));
             rx->setContentionBlocked(false);
             if (scenario == 8 || scenario == 9) {
                 wait(SimTime(101, SIMTIME_US));
@@ -366,21 +378,23 @@ record-vector-results = false
 record-scalar-results = false
 **.wlan[*].agent.typename = ""
 **.wlan[*].mgmt.typename = "Ieee80211MgmtAdhoc"
-**.wlan[*].opMode = "a"
+**.wlan[*].opMode = ${scenario} == 5 || ${scenario} == 7 ? "ac" : "a"
+**.wlan[*].radio.bandName = "5 GHz (mapped 20 MHz)"
+**.wlan[*].radio.channelNumber = 0
 **.wlan[*].bitrate = 6Mbps
 **.wlan[*].mac.qosStation = true
 *.test.scenario = ${scenario=0..18}
 *.arrival.scenario = ${scenario}
 **.wlan[*].mac.hcf.typename = "LifetimeHcf"
 **.wlan[*].mac.hcf.isBlockAckSupported = ${scenario} == 1
-*.host.wlan[*].mac.hcf.edca.edcaf[*].msduLifetime = (${scenario} == 2 ? 1s : ${scenario} == 3 ? 100s : ${scenario} == 15 ? 2ms : (${scenario} >= 8 && ${scenario} <= 10) || ${scenario} == 14 ? 100us : 0.512s)
+*.host.wlan[*].mac.hcf.edca.edcaf[*].msduLifetime = (${scenario} == 2 ? 999424us : ${scenario} == 3 ? 51200ms : ${scenario} == 15 ? 2048us : (${scenario} >= 8 && ${scenario} <= 10) || ${scenario} == 14 ? 1024us : 0.512s)
 *.host.wlan[*].mac.hcf.edca.edcaf[*].recoveryProcedure.shortRetryLimit = ${scenario} == 15 ? 100 : 7
 *.host.wlan[*].mac.hcf.rtsPolicy.rtsThreshold = ${scenario} == 14 ? 0B : ${scenario} == 18 ? 150B : 2346B
 *.host.wlan[*].mac.hcf.testIfs = ${scenario} == 10 ? 200us : 0s
 **.wlan[*].mac.hcf.originatorMacDataService.msduAggregationPolicy.typename = "BasicMsduAggregationPolicy"
 **.wlan[*].mac.hcf.originatorMacDataService.msduAggregationPolicy.subframeNumThreshold = ${scenario} == 5 || ${scenario} == 7 ? 2 : 1000
 **.wlan[*].mac.hcf.originatorMacDataService.mpduAggregationPolicy.typename = ""
-**.wlan[*].mac.hcf.originatorMacDataService.fragmentationPolicy.fragmentationThreshold = ${scenario} == 6 ? 130B : 1500B
+**.wlan[*].mac.hcf.originatorMacDataService.fragmentationPolicy.fragmentationThreshold = ${scenario} == 6 ? 256B : 1500B
 **.wlan[*].mac.hcf.rateSelection.dataFrameBitrate = 6Mbps
 **.wlan[*].mac.hcf.edca.edcaf[*].cwMin = 0
 *.host.wlan[*].mac.hcf.edca.edcaf[*].cwMax = ${scenario} == 14 ? 7 : 0

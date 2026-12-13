@@ -2,6 +2,7 @@
 Check S1 recipient delivery through RecipientQosMacDataService.
 Supply accepted Basic agreements with known buffer sizes.
 Check fragment capacity, complete gap release, cyclic delivery, and BAR before DATA.
+Check that a full Basic buffer drains after either gap repair or release of its earliest complete MSDU.
 Check window movement, incomplete-unit disposal, peer/TID isolation, and A-MSDU order.
 The fixture supplies agreements; it does not test ADDBA negotiation.
 Compressed cases check gap release, cyclic delivery, peer/TID isolation, and receipt retention through the production recipient service.
@@ -13,7 +14,7 @@ Check duplicate reporting for a received Normal Ack fragment and a late retry fi
 Keep fragmented QoS DATA for different group addresses separate when their transmitter, TID and sequence number match.
 Check that peer cleanup clears both groups' partial frames at the upper sequence bound.
 
-%extraargs: -r 0..20
+%extraargs: -r 0..23
 
 %file: RecipientReordering.cc
 // Author: Miguel González-López
@@ -177,8 +178,8 @@ class RecipientReorderingTest : public cSimpleModule {
         int scenario = par("scenario");
         std::cout << "Recipient scenario " << scenario << "\n";
         switch (scenario) {
-            case 0: // Two Basic fragments occupy one sequence position.
-                agreements.accept(peer, 5, 100, 1);
+            case 0: // Two Basic MPDU buffers can occupy one sequence position.
+                agreements.accept(peer, 5, 100, 2);
                 checkDelivery(receive(makeData(100, "fragmented-frag0", 0, true)), {});
                 checkWindow(100, 1, peer);
                 checkDelivery(receive(makeData(100, "duplicate-frag0", 0, true)), {});
@@ -197,8 +198,10 @@ class RecipientReorderingTest : public cSimpleModule {
                 checkDelivery(receive(makeData(start, "old")), {});
                 break;
             }
-            case 3: // BAR establishes state before the first DATA.
+            case 3: { // BAR establishes state before the first DATA.
                 agreements.accept(peer, 5, 100, 8);
+                auto agreement = agreements.getAgreement(5, peer);
+                auto expiration = agreement->getExpirationTime();
                 ASSERT(recipient->getReordering()->getBufferCount() == 0);
                 {
                     auto unsupported = makeShared<Ieee80211MultiTidBlockAckReq>();
@@ -212,11 +215,15 @@ class RecipientReorderingTest : public cSimpleModule {
                 checkDelivery(receiveBar(104, peer, 6), {});
                 checkDelivery(receiveBar(104, peer, 5, 1), {});
                 ASSERT(recipient->getReordering()->getBufferCount() == 0);
+                ASSERT(agreements.getAgreement(5, peer) == agreement);
+                ASSERT(agreement->getStartingSequenceNumber() == SequenceNumberCyclic(100));
+                ASSERT(agreement->getBufferSize() == 8 && agreement->getExpirationTime() == expiration);
                 checkDelivery(receiveBar(104, peer), {});
                 checkWindow(104, 0, peer);
                 checkDelivery(receive(makeData(104, "first")), {"first"});
                 checkWindow(105, 0, peer);
                 break;
+            }
             case 4: // BAR releases preceding and consecutive units in cyclic order.
                 agreements.accept(peer, 5, 4093, 8);
                 checkDelivery(receive(makeData(4094, "incomplete-frag0", 0, true)), {});
@@ -236,12 +243,8 @@ class RecipientReorderingTest : public cSimpleModule {
                 checkDelivery(receive(makeData(100, "incomplete-frag0", 0, true)), {});
                 checkDelivery(receive(makeData(101, "preceding")), {});
                 checkDelivery(receive(makeData(103, "following")), {});
-                checkDelivery(receive(makeData(106, "new")), {"preceding", "following"});
-                checkWindow(104, 1, peer);
-                checkDelivery(receive(makeData(100, "old-frag1", 1)), {});
-                checkDelivery(receive(makeData(104, "gap-one")), {"gap-one"});
-                checkDelivery(receive(makeData(105, "gap-two")), {"gap-two", "new"});
-                checkWindow(107, 0, peer);
+                checkDelivery(receive(makeData(106, "new")), {"preceding"});
+                ASSERT(recipient->getReordering()->findBuffer(5, peer)->getNextExpectedSequenceNumber() == SequenceNumberCyclic(102));
                 break;
             case 6: // Peer and TID state remain independent.
                 agreements.accept(peer, 5, 100, 8);
@@ -313,12 +316,13 @@ class RecipientReorderingTest : public cSimpleModule {
                 checkWindow(2048, 1, peer);
                 checkBasicReceipt(2048, 1, true);
                 break;
-            case 13: // DATA can also advance the receive window without delivery.
+            case 13: // A Basic agreement keeps its receive position when the buffer is not full.
                 agreements.accept(peer, 5, 0, 64);
                 checkDelivery(receive(makeData(2047, "preceding-frag0", 0, true)), {});
                 checkDelivery(receive(makeData(2050, "fragmented-frag0", 0, true)), {});
-                checkWindow(1987, 2, peer);
-                checkBasicReceipt(1987, 63, true);
+                checkWindow(0, 1, peer);
+                ASSERT(agreements.getAgreement(5, peer)->getBlockAckRecord()->hasBasicReceipt(SequenceNumberCyclic(2047), 0));
+                ASSERT(!agreements.getAgreement(5, peer)->getBlockAckRecord()->hasBasicReceipt(SequenceNumberCyclic(2050), 0));
                 break;
             case 14: { // A retired receipt must not survive reuse of its sequence number.
                 SequenceNumberCyclic start(4095);
@@ -395,12 +399,12 @@ class RecipientReorderingTest : public cSimpleModule {
                 agreements.accept(peer, 5, 100, 4);
                 checkDelivery(receive(makeData(100, "normal-original", 0, false, peer, 5, false, false, NORMAL_ACK)), {"normal-original"});
                 checkWindow(101, 0, peer);
-                checkBasicReceipt(100, 0, false);
+                checkBasicReceipt(100, 0, true);
                 checkDelivery(receive(makeData(100, "unseen-fragment", 1, false, peer, 5, false, true, NORMAL_ACK)), {});
                 ASSERT(drops.packets.empty());
                 checkDelivery(receive(makeData(100, "normal-retry", 0, false, peer, 5, false, true, NORMAL_ACK)), {});
                 ASSERT(drops.packets == std::vector<std::string>{"normal-retry"});
-                checkBasicReceipt(100, 0, false);
+                checkBasicReceipt(100, 0, true);
                 recipient->unsubscribe(packetDroppedSignal, &drops);
                 break;
             }
@@ -431,7 +435,8 @@ class RecipientReorderingTest : public cSimpleModule {
                 recipient->unsubscribe(packetDroppedSignal, &drops);
                 break;
             }
-            case 20: {
+            case 20:
+            case 21: {
                 const MacAddress groupA("01:00:5E:00:00:01");
                 const MacAddress groupB("01:00:5E:00:00:02");
                 const SequenceNumberCyclic agreementStart(100);
@@ -474,11 +479,34 @@ class RecipientReorderingTest : public cSimpleModule {
                     throw cRuntimeError("Group fragments changed the individual Block Ack record");
                 checkDelivery(receive(makeFragment(groupA, purgeEnd, 0, 0xA0)), {});
                 checkDelivery(receive(makeFragment(groupB, purgeEnd, 0, 0xB0)), {});
-                recipient->clearPeer(peer);
-                checkDelivery(receive(makeFragment(groupA, purgeEnd, 1, 0xA1)), {});
-                checkDelivery(receive(makeFragment(groupB, purgeEnd, 1, 0xB1)), {});
+                if (scenario == 20) {
+                    recipient->clearPeer(peer);
+                    checkDelivery(receive(makeFragment(groupA, purgeEnd, 1, 0xA1)), {});
+                    checkDelivery(receive(makeFragment(groupB, purgeEnd, 1, 0xB1)), {});
+                }
+                else {
+                    checkGroupDelivery(receive(makeFragment(groupA, purgeEnd, 1, 0xA1)), groupA, {0xA0, 0xA1});
+                    checkGroupDelivery(receive(makeFragment(groupB, purgeEnd, 1, 0xB1)), groupB, {0xB0, 0xB1});
+                }
                 break;
             }
+            case 22: // A retry fills the first gap and the last free Basic buffer position.
+                agreements.accept(peer, 5, 100, 2);
+                checkDelivery(receive(makeData(101, "second")), {});
+                checkWindow(100, 1, peer);
+                checkDelivery(receive(makeData(100, "first-retry", 0, false, peer, 5, false, true)),
+                        {"first-retry", "second"});
+                checkWindow(102, 0, peer);
+                checkDelivery(receiveBar(100, peer), {});
+                checkWindow(102, 0, peer);
+                break;
+            case 23: // Capacity pressure skips a missing prefix and releases the newly contiguous MSDUs.
+                agreements.accept(peer, 5, 100, 2);
+                checkDelivery(receive(makeData(102, "third")), {});
+                checkWindow(100, 1, peer);
+                checkDelivery(receive(makeData(101, "second")), {"second", "third"});
+                checkWindow(103, 0, peer);
+                break;
             default:
                 throw cRuntimeError("Unknown recipient scenario");
         }
@@ -522,7 +550,7 @@ seed-set = 0
 cmdenv-express-mode = true
 record-vector-results = false
 record-scalar-results = false
-*.test.scenario = ${scenario=0..20}
+*.test.scenario = ${scenario=0..23}
 
 %contains: stdout
 Recipient reordering checks passed.

@@ -76,7 +76,7 @@ abstract = false
 seed-set = 9
 sim-time-limit = 0.008s
 *.expectFragment = ${scenario="disabled","fits","shortLifetime"} == "fits"
-**.edcaf[*].msduLifetime = ${scenario} == "shortLifetime" ? 1ms : 10ms
+**.edcaf[*].msduLifetime = ${scenario} == "shortLifetime" ? 400us : 10ms
 ned-path = ../../../../../showcases
 *.tester.testName = "wifi_basic_fragment_feedback_airtime"
 *.wifiHost1.app[0].messageLength = 2500B

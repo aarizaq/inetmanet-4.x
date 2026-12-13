@@ -150,10 +150,15 @@ longData.insertAtBack(makeShared<ByteCountChunk>(B(1000)));
 
 recovery.dataFrameTransmissionFailed(&shortData, shortHeader);
 verifyRecovery(1, 31);
+ASSERT(recovery.getRetryCountOrZero(&shortData, shortHeader) == 1);
+ASSERT(recovery.getRetryCountOrZero(&longData, longHeader) == 0);
 recovery.dataFrameTransmissionFailed(&longData, longHeader);
 verifyRecovery(2, 63);
+ASSERT(recovery.getRetryCountOrZero(&shortData, shortHeader) == 1);
+ASSERT(recovery.getRetryCountOrZero(&longData, longHeader) == 1);
 recovery.ackFrameReceived(&longData, longHeader);
 verifyRecovery(2, 63); // This exchange can have a successor in the same TXOP.
+ASSERT(recovery.getRetryCountOrZero(&longData, longHeader) == 0);
 recovery.txopCompleted();
 verifyRecovery(0, 15);
 recovery.edcaTransmissionFailed();
@@ -161,6 +166,8 @@ verifyRecovery(1, 31);
 if (recovery.getRetryCount(&shortData, shortHeader) != 1)
     throw cRuntimeError("TXOP completion and BAR failure changed the outstanding DATA retry count");
 recovery.dropFrame(shortHeader);
+ASSERT(recovery.getRetryCountOrZero(&shortData, shortHeader) == 0);
+verifyRecovery(1, 31);
 if (recovery.hasDataRetry())
     throw cRuntimeError("Both DATA retry entries should have been cleared");
 
@@ -320,7 +327,18 @@ for (int start : {100, 4094}) {
         compressedAck.processReceivedCompressedBlockAck(response, &active);
         ASSERT(compressedAck.getQoSDataAckStatus(earlier) == (responseOffset == 0 ?
             QosAckHandler::Status::BLOCK_ACK_ARRIVED_ACKED : QosAckHandler::Status::BLOCK_ACK_NOT_YET_REQUESTED));
-        ASSERT(compressedAck.isEligibleToTransmit(requested));
+        if (responseOffset == 0)
+            ASSERT(compressedAck.isEligibleToTransmit(requested));
+        else {
+            ASSERT(compressedAck.getQoSDataAckStatus(requested) == QosAckHandler::Status::WAITING_FOR_BLOCK_ACK);
+            ASSERT(!compressedAck.isEligibleToTransmit(requested));
+            ASSERT(compressedAck.isOutstandingFrame(requested));
+            compressedAck.processTransmittedBlockAckReq(request, &active);
+            ASSERT(!compressedAck.isOutstandingFrame(requested));
+            compressedAck.processReceivedCompressedBlockAck(response, &active);
+            ASSERT(!compressedAck.isOutstandingFrame(requested));
+            ASSERT(!compressedAck.isEligibleToTransmit(requested));
+        }
         ASSERT(compressedAck.getQoSDataAckStatus(unsent) == QosAckHandler::Status::FRAME_NOT_YET_TRANSMITTED);
         ASSERT(compressedAck.getQoSDataAckStatus(otherTid) == QosAckHandler::Status::BLOCK_ACK_NOT_YET_REQUESTED);
         ASSERT(compressedAck.getQoSDataAckStatus(outsideWindow) == QosAckHandler::Status::BLOCK_ACK_NOT_YET_REQUESTED);
@@ -331,6 +349,15 @@ for (int start : {100, 4094}) {
         response->setBlockAckBitmap(outsideBitmap);
         compressedAck.processReceivedCompressedBlockAck(response, &active);
         ASSERT(compressedAck.getQoSDataAckStatus(outsideWindow) == QosAckHandler::Status::BLOCK_ACK_NOT_YET_REQUESTED);
+        if (responseOffset != 0) {
+            BitVector confirmation;
+            for (int bit = 0; bit < 64; bit++)
+                confirmation.appendBit(bit == 0);
+            response->setBlockAckBitmap(confirmation);
+            compressedAck.processReceivedCompressedBlockAck(response, &active);
+            ASSERT(compressedAck.getQoSDataAckStatus(requested) == QosAckHandler::Status::BLOCK_ACK_ARRIVED_ACKED);
+            ASSERT(!compressedAck.isOutstandingFrame(requested));
+        }
     }
 }
 auto duration = SimTime(1, SIMTIME_US);

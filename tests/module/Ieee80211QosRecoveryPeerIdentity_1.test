@@ -1,7 +1,7 @@
 %description:
 Equal TID, sequence, and fragment values at two receivers require separate retry counters.
 Check failed attempts, acknowledgment, and retry-limit disposal before any DATA lifetime expiry.
-Use the production recovery procedure with both short and long retry counters.
+Use the production recovery procedure with DATA lengths below and above the RTS threshold.
 
 %file: QosRecoveryPeerIdentityTest.cc
 // Author: Miguel González-López
@@ -56,12 +56,17 @@ class QosRecoveryPeerIdentityTest : public cSimpleModule
         ASSERT(recovery->isRetryLimitReached(&first, firstHeader));
         ASSERT(!recovery->isRetryLimitReached(&second, secondHeader));
         recovery->retryLimitReached(&first, firstHeader);
+        ASSERT(recovery->getRetryCountOrZero(&first, firstHeader) == 0);
         ASSERT(recovery->getRetryCount(&second, secondHeader) == 1);
         recovery->ackFrameReceived(&second, secondHeader);
         if (recovery->getRetryCountOrZero(&second, secondHeader) != 0)
             throw cRuntimeError("Acknowledgment must retire the second receiver's retry count");
         // Resolved sequence/fragment identities can be used again after sequence wrap.
-        recovery->rtsFrameTransmissionFailed(firstHeader);
+        for (int attempt = 1; attempt <= 3; attempt++) {
+            recovery->rtsFrameTransmissionFailed(firstHeader);
+            ASSERT(recovery->isRtsFrameRetryLimitReached(&first, firstHeader) == (attempt == 3));
+        }
+        ASSERT(recovery->getRetryCountOrZero(&second, secondHeader) == 0);
         recovery->dropFrame(firstHeader);
         if (recovery->getRetryCountOrZero(&first, firstHeader) != 0)
             throw cRuntimeError("A reused DATA identity must start with zero retries");
@@ -75,7 +80,7 @@ class QosRecoveryPeerIdentityTest : public cSimpleModule
         auto procedure = check_and_cast<QosRecoveryProcedure *>(recovery);
         verifyCounters(procedure, 100);
         verifyCounters(procedure, 300);
-        std::cout << "Peer retry identity: short and long counters remain independent.\n";
+        std::cout << "Peer retry identity: counters remain independent at both DATA lengths.\n";
         endSimulation();
     }
 
@@ -132,4 +137,4 @@ record-vector-results = false
 **.mobility.constraintAreaMaxZ = 1m
 
 %contains: stdout
-Peer retry identity: short and long counters remain independent.
+Peer retry identity: counters remain independent at both DATA lengths.

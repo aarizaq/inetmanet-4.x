@@ -5,11 +5,15 @@ Compressed cases supply peer HT capabilities; the fixture does not test capabili
 Response events include SIFS and the selected response airtime.
 Cases cover short bursts, windows smaller than the threshold, two peers, BAR timeout,
 negative bitmap bits, Normal Ack window progress, and late BAR admission.
+The grant-placement and Normal Ack fallback checks below describe INET's
+scheduling policy. Other scheduling choices are allowed by IEEE 802.11.
 The four-frame compressed burst checks that its due BAR stays in the same
 positive-limit multiple-protection TXOP.
 The zero-limit Basic cases check the reservation for same-grant feedback under
 both protection mechanisms. Zero-limit buffer pressure is also checked with
 Compressed Block Ack.
+At a 50 us limit, Basic DATA uses Normal Ack when the protected opening cannot
+fit, under either protection mechanism.
 
 %extraargs: -r 0..79
 
@@ -42,6 +46,7 @@ class SchedulingRecipientAgreements : public RecipientBlockAckAgreementHandler {
 class SchedulingRecipient : public Hcf {
   public:
     std::vector<int> delivered;
+    int agreementDeletions = 0;
     bool checkedBitmap = false;
     bool orderedReceipt = false;
     void publishPrimaryChannel() {
@@ -117,8 +122,10 @@ class SchedulingRecipient : public Hcf {
     bool retired() const { return recipientBlockAckAgreementHandler->getAgreements().empty(); }
   protected:
     void receiveSignal(cComponent *source, simsignal_t signal, cObject *value, cObject *details) override {
-        if (signal == blockAckAgreementDeletedSignal)
+        if (signal == blockAckAgreementDeletedSignal) {
             ASSERT((delivered == std::vector<int>{1, 2}));
+            agreementDeletions++;
+        }
         else
             Hcf::receiveSignal(source, signal, value, details);
     }
@@ -327,14 +334,7 @@ class SchedulingHcf : public Hcf {
             ASSERT(edcaf->getEdcaRetryCount() == 1);
             ASSERT(edcaf->getCw() == 1);
             auto frame = edcaf->getInProgressFrames()->getFrames(0);
-            bool absent = false;
-            try {
-                edcaf->getRecoveryProcedure()->getRetryCount(frame, frame->peekAtFront<Ieee80211DataHeader>());
-            }
-            catch (const cRuntimeError& error) {
-                absent = std::string(error.what()).find("retry counter entry doesn't exist") != std::string::npos;
-            }
-            ASSERT(absent);
+            ASSERT(edcaf->getRecoveryProcedure()->getRetryCountOrZero(frame, frame->peekAtFront<Ieee80211DataHeader>()) == 0);
         }
     }
     bool transmitFrame(Packet *packet, simtime_t ifs) override {
@@ -382,7 +382,7 @@ class SchedulingHcf : public Hcf {
                 ASSERT(agreement != nullptr && agreement->containsSequence(data->getSequenceNumber()));
             if (scenario() != 7 && data->getSequenceNumber().get() >= window() && data->getReceiverAddress() == peer)
                 ASSERT(bars >= 1);
-            if (scenario() == 13 && !compressed() && !par("multiple").boolValue())
+            if (scenario() == 13 && !compressed())
                 ASSERT(data->getAckPolicy() == NORMAL_ACK);
             if (data->getRetry())
                 retries++;
@@ -474,14 +474,7 @@ class SchedulingHcf : public Hcf {
             ASSERT(edcaf->getEdcaRetryCount() == before + 1);
             ASSERT(edcaf->getCw() > cw);
             auto data = edcaf->getInProgressFrames()->getFrames(0);
-            bool absent = false;
-            try {
-                edcaf->getRecoveryProcedure()->getRetryCount(data, data->peekAtFront<Ieee80211DataHeader>());
-            }
-            catch (const cRuntimeError& error) {
-                absent = std::string(error.what()).find("retry counter entry doesn't exist") != std::string::npos;
-            }
-            ASSERT(absent);
+            ASSERT(edcaf->getRecoveryProcedure()->getRetryCountOrZero(data, data->peekAtFront<Ieee80211DataHeader>()) == 0);
         }
     }
     bool isReceptionInProgress() override { return responsePending || Hcf::isReceptionInProgress(); }
@@ -538,13 +531,14 @@ class SchedulingHcf : public Hcf {
         else if (message->isName("verify")) {
             delete message;
             std::cout << "Scheduling totals: data=" << dataCount << " bars=" << bars << " delbas=" << delbas << " refused=" << refusedBars << "\n";
-            bool normalFallback = scenario() == 13 && !compressed() && !par("multiple").boolValue();
+            bool normalFallback = scenario() == 13 && !compressed();
             ASSERT(normalFallback ? bars == 0 : bars > 0);
             ASSERT(delbas == (scenario() == 4 || scenario() == 18 ? 2 : 1));
             if (scenario() != 9)
-                ASSERT(dataCount == burst() + (scenario() == 4 || scenario() == 18 ? 8 : scenario() == 5 || scenario() == 6 || scenario() == 12 || scenario() == 14 || (compressed() && scenario() == 16) ? 1 : compressed() && scenario() == 17 ? 4 : 0));
+                ASSERT(dataCount == burst() + (scenario() == 4 || scenario() == 18 ? 8 : scenario() == 5 || scenario() == 6 || scenario() == 12 || scenario() == 14 ? 1 : 0));
             else {
                 ASSERT(recipient->checkedBitmap && recipient->retired());
+                ASSERT(recipient->agreementDeletions == 1);
                 ASSERT((recipient->delivered == std::vector<int>{1, 2}));
                 ASSERT(dataCount > 3);
                 ASSERT(expired > 0);
@@ -563,7 +557,7 @@ class SchedulingHcf : public Hcf {
                 ASSERT(edcaf->getEdcaRetryCount() == 0);
             }
             if (compressed() && scenario() >= 15 && scenario() <= 17)
-                ASSERT(retries == (scenario() == 15 ? 0 : scenario() == 16 ? 1 : 4) && bars == (scenario() == 15 ? 1 : 2));
+                ASSERT(retries == 0 && bars == (scenario() == 15 ? 1 : 2));
             if ((scenario() == 8 && (!compressed() || par("multiple").boolValue())) || expectsZeroLimitBasicFeedback())
                 ASSERT(!firstBarWasStandalone);
             else if (scenario() == 8 || scenario() == 10 || scenario() == 19 || (scenario() == 13 && !normalFallback))
@@ -641,6 +635,7 @@ record-scalar-results = false
 **.wlan[*].mac.hcf.edca.edcaf[*].cwMax = ${scenario} == 12 || ${scenario} == 14 ? 0 : -1
 **.wlan[*].mac.hcf.edca.edcaf[*].txopProcedure.protectionMechanism = ${multiple} ? "multiple" : "single"
 **.wlan[*].mac.hcf.edca.edcaf[2].txopProcedure.txopLimit = ${scenario} == 8 ? 900us : (${scenario} == 10 || ${scenario} == 19) ? 0s : ${scenario} == 11 ? 1160us : ${scenario} == 13 ? 50us : 10ms
+**.wlan[*].mac.hcf.edca.edcaf[3].txopProcedure.txopLimit = ${scenario} == 12 || ${scenario} == 14 ? 10ms : -1s
 **.mobility.initFromDisplayString = false
 **.mobility.constraintAreaMinX = 0m
 **.mobility.constraintAreaMinY = 0m

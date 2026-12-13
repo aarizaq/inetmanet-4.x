@@ -1,5 +1,5 @@
 %description:
-Tests initialWindow = "rfc3390" at LegacyTcp, whose default is "rfc2001". The
+Tests initialWindow = "rfc3390" over the scenario base, which sets "rfc2001". The
 window is the upper bound of RFC 5681 section 3.1, min(4*SMSS, max(2*SMSS,
 4380)) = 4096 bytes with an SMSS of 1024. The client sends four segments before
 the first ACK arrives.
@@ -39,7 +39,7 @@ while($sor = <FILE>)
 [1.001 A004] A.1000 > B.2000: A 1025:2049(1024) ack 501 win 16384 
 [1.001 A005] A.1000 > B.2000: A 2049:3073(1024) ack 501 win 16384 
 [1.001 A006] A.1000 > B.2000: A 3073:4097(1024) ack 501 win 16384 
-[1.003 B002] A.1000 < B.2000: A ack 2049 win 16384 
+[1.003 B002] A.1000 < B.2000: A 501:501(0) ack 2049 win 16384 
 %#--------------------------------------------------------------------------------------------------------------
 %postrun-command: grep "undisposed object:" test.out > test_undisposed.out || true
 %not-contains: test_undisposed.out

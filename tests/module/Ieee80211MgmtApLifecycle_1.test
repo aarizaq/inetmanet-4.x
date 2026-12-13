@@ -22,7 +22,7 @@ class TestIeee80211MgmtAp : public Ieee80211MgmtAp
 {
   public:
     std::vector<int> sentSubtypes;
-    std::vector<Ieee80211ReasonCode> sentDeauthReasons;
+    std::vector<Ieee80211StatusCode> associationResponseStatuses;
 
   protected:
     virtual void start() override
@@ -36,10 +36,10 @@ class TestIeee80211MgmtAp : public Ieee80211MgmtAp
             int subtype, const MacAddress& destAddr, uint64_t transactionId = 0) override
     {
         sentSubtypes.push_back(subtype);
-        if (subtype == ST_DEAUTHENTICATION) {
-            auto deauth = dynamicPtrCast<const Ieee80211DeauthenticationFrame>(body);
-            if (deauth != nullptr)
-                sentDeauthReasons.push_back(deauth->getReasonCode());
+        if (subtype == ST_ASSOCIATIONRESPONSE) {
+            auto response = dynamicPtrCast<const Ieee80211AssociationResponseFrame>(body);
+            if (response != nullptr)
+                associationResponseStatuses.push_back(response->getStatusCode());
         }
     }
 
@@ -66,20 +66,21 @@ class TestIeee80211MgmtAp : public Ieee80211MgmtAp
         auto packet = new Packet("AssociationRequest");
         auto body = makeShared<Ieee80211AssociationRequestFrame>();
         body->setSSID(ssid.c_str());
-        Ieee80211SupportedRatesElement rates;
-        rates.numRates = 1;
-        rates.rate[0] = 6;
-        body->setSupportedRates(rates);
+        // The injected station uses the same operational rate set as this AP.
+        setSupportedRateElements(body);
         if (mib->isHtOperationSupported()) {
             body->setHtCapabilitiesPresent(true);
             body->setHtCapabilities(makeHtCapabilitiesElement(mib->localHtCapabilities));
         }
-        body->setChunkLength(B(100));
+        body->setChunkLength(B(6 + strlen(body->getSSID())) +
+                             getSupportedRateElementsLength(body) + getHtMgmtElementsLength(body));
         packet->insertAtBack(body);
         auto header = makeShared<Ieee80211MgmtHeader>();
         header->setType(ST_ASSOCIATIONREQUEST);
         header->setTransmitterAddress(address);
         header->setReceiverAddress(mib->address);
+        header->setAddress3(mib->address);
+        header->setAddress3(mib->address);
         handleAssociationRequestFrame(packet, header);
     }
 
@@ -142,6 +143,7 @@ class Ieee80211MgmtApLifecycleTest : public cSimpleModule
         auto mgmt = check_and_cast<TestIeee80211MgmtAp *>(getModuleByPath("^.ap.wlan[0].mgmt"));
         auto mib = check_and_cast<Ieee80211Mib *>(getModuleByPath("^.ap.wlan[0].mib"));
         const MacAddress staAddress("02:00:00:00:00:09");
+        const MacAddress pendingAddress("02:00:00:00:00:0A");
 
         // 1. Initial State: station authenticates and associates
         mgmt->submitAuthenticationRequest(staAddress);
@@ -154,7 +156,13 @@ class Ieee80211MgmtApLifecycleTest : public cSimpleModule
         ASSERT(mgmt->getStationStatus(staAddress) == Ieee80211Mib::ASSOCIATED);
         ASSERT(mgmt->hasCommittedAid(staAddress));
         ASSERT(mgmt->hasPeerHtState(staAddress));
+        ASSERT(mib->findPeerHtState(staAddress)->advertisedCapabilities.rxMcsSupported[0]);
         std::cout << "Station successfully associated before AP shutdown.\n";
+
+        mgmt->submitAuthenticationRequest(pendingAddress);
+        mgmt->submitAssociationRequest(pendingAddress);
+        ASSERT(mgmt->getPendingTransactionId(pendingAddress) != 0);
+        ASSERT(!mgmt->hasCommittedAid(pendingAddress));
 
         // 2. AP is shut down at t=10us via ScenarioManager
         wait(SimTime(15, SIMTIME_US)); // wait until t=15us (AP is down)
@@ -164,6 +172,15 @@ class Ieee80211MgmtApLifecycleTest : public cSimpleModule
         ASSERT(mib->bssAccessPointData.associationIds.empty());
         ASSERT(mgmt->isStaListEmpty());
         ASSERT(!mgmt->hasPeerHtState(staAddress));
+        ASSERT(mgmt->getPendingTransactionId(pendingAddress) == 0);
+        bool missingReservation = false;
+        try {
+            mib->commitAssociationId(pendingAddress);
+        }
+        catch (const cRuntimeError& error) {
+            missingReservation = std::string(error.what()).find("No IEEE 802.11 association ID is reserved") != std::string::npos;
+        }
+        ASSERT(missingReservation);
         std::cout << "AP lifecycle teardown cleared all station, AID, and peer HT states.\n";
 
         // 3. AP is restarted at t=20us via ScenarioManager
@@ -175,16 +192,16 @@ class Ieee80211MgmtApLifecycleTest : public cSimpleModule
         ASSERT(!mgmt->hasPeerHtState(staAddress));
 
         // 4. Former station attempts to associate directly WITHOUT authenticating first
-        size_t deauthCountBefore = mgmt->sentDeauthReasons.size();
+        size_t responseCountBefore = mgmt->associationResponseStatuses.size();
         mgmt->submitAssociationRequest(staAddress);
 
-        // AP must reject unauthenticated association request with Deauthentication (RC_NONAUTH_ASS_REQUEST)
-        ASSERT(mgmt->sentDeauthReasons.size() == deauthCountBefore + 1);
-        ASSERT(mgmt->sentDeauthReasons.back() == RC_NONAUTH_ASS_REQUEST);
+        // IEEE 802.11-2024 11.3.5.3(a)-(b) requires an Association Response refusing State 1.
+        ASSERT(mgmt->associationResponseStatuses.size() == responseCountBefore + 1);
+        ASSERT(mgmt->associationResponseStatuses.back() != SC_SUCCESSFUL);
         ASSERT(!mgmt->hasStation(staAddress) || mgmt->getStationStatus(staAddress) != Ieee80211Mib::ASSOCIATED);
         ASSERT(!mgmt->hasCommittedAid(staAddress));
         ASSERT(!mgmt->hasPeerHtState(staAddress));
-        std::cout << "Former station unauthenticated association request correctly rejected with deauthentication.\n";
+        std::cout << "Former station unauthenticated association request refused.\n";
 
         // 5. Former station authenticates again
         mgmt->submitAuthenticationRequest(staAddress);
@@ -199,6 +216,7 @@ class Ieee80211MgmtApLifecycleTest : public cSimpleModule
         ASSERT(mgmt->getStationStatus(staAddress) == Ieee80211Mib::ASSOCIATED);
         ASSERT(mgmt->hasCommittedAid(staAddress));
         ASSERT(mgmt->hasPeerHtState(staAddress));
+        ASSERT(mib->findPeerHtState(staAddress)->advertisedCapabilities.rxMcsSupported[0]);
         std::cout << "Former station successfully re-authenticated and re-associated after AP restart.\n";
     }
 };
@@ -289,7 +307,7 @@ Station successfully associated before AP shutdown.
 AP lifecycle teardown cleared all station, AID, and peer HT states.
 
 %contains: stdout
-Former station unauthenticated association request correctly rejected with deauthentication.
+Former station unauthenticated association request refused.
 
 %contains: stdout
 Former station successfully re-authenticated and re-associated after AP restart.

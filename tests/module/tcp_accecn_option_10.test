@@ -3,7 +3,12 @@ Tests the zero test of the AccECN option (RFC 9768 section 3.2.3.2.4): the
 tester sets the fields of the option on the SYN-ACK to 0. The client "MAY check
 that the initial value of the EE0B field or the EE1B field is non-zero", and if
 not, it "will switch into a mode that ignores AccECN Options for this
-half-connection": it reads no later option. It still sends the option.
+half-connection": it reads no later option. Tcp makes the check, as Linux does
+on the SYN-ACK (tcp_ecn.h:479-484, 453-464, 150-155), and then reads no option
+(tcp_input.c:401-402). It still sends the option. The options of the server
+report 3000 bytes that arrived ECT(0), but a STATUS request at t=2 shows that
+the client counted none of them: deliveredE0Bytes (Linux
+tcpi_delivered_e0_bytes) is 0.
 
 %inifile: omnetpp.ini
 [General]
@@ -17,6 +22,7 @@ cmdenv-express-mode=false
 cmdenv-log-prefix="[%c]: "
 
 *.cli_app.sendScript="1.0 3000"
+*.cli_app.statusRequestScript="2"
 *.*_tcp.tcpEcnMode = "accecn"
 *.tcptester.script="b1 zeroaccecn"
 
@@ -36,22 +42,26 @@ while($sor = <FILE>)
 %postrun-command:  perl ./postrun.pl
 %#--------------------------------------------------------------------------------------------------------------
 %contains: postrun-command(1).out
-[0.003 B001] A.1000 < B.2000: A S W 500:500(0) ack 1 win 16384   Option(s): MaxSegSize NOP AccECN0(e0b=0,ceb=0,e1b=0)# zeroing the AccECN option
+[0.003 B001] A.1000 < B.2000: A S W 500:500(0) ack 1 win 16384   Option(s): MaxSegSize(1024) NOP AccECN0(e0b=0,ceb=0,e1b=0)# zeroing the AccECN option
 cli_tcp: SYN_SENT --> ESTABLISHED  (on RCV_SYN_ACK)
-[0.005 A002] A.1000 > B.2000: A W ack 501 win 16384   Option(s): NOP AccECN0(e0b=1,ceb=0,e1b=1)
+[0.005 A002] A.1000 > B.2000: A W 1:1(0) ack 501 win 16384   Option(s): NOP AccECN0(e0b=1,ceb=0,e1b=1)
 srv_tcp: SYN_RCVD --> ESTABLISHED  (on RCV_ACK)
 [1.001 A003] A.1000 > B.2000: A E N 1:1013(1012) ack 501 win 16384 ECT(0)   Option(s): NOP AccECN0(e0b=1,ceb=0,e1b=1)
-[1.203 B002] A.1000 < B.2000: A E N ack 1013 win 16384   Option(s): NOP NOP NOP AccECN0(e0b=1013)
+[1.203 B002] A.1000 < B.2000: A E N 501:501(0) ack 1013 win 16384   Option(s): NOP NOP NOP AccECN0(e0b=1013)
 [1.205 A004] A.1000 > B.2000: A E N 1013:2037(1024) ack 501 win 16384 ECT(0) 
-[1.407 B003] A.1000 < B.2000: A E N ack 2037 win 16384   Option(s): NOP NOP NOP AccECN0(e0b=2037)
-[1.409 A005] A.1000 > B.2000: A E N 2037:3001(964) ack 501 win 16384 ECT(0) 
-[1.611 B004] A.1000 < B.2000: A E N ack 3001 win 16384   Option(s): NOP NOP NOP AccECN0(e0b=3001)
+[1.407 B003] A.1000 < B.2000: A E N 501:501(0) ack 2037 win 16384   Option(s): NOP NOP NOP AccECN0(e0b=2037)
+[1.409 A005] A.1000 > B.2000: A P E N 2037:3001(964) ack 501 win 16384 ECT(0) 
+[1.611 B004] A.1000 < B.2000: A E N 501:501(0) ack 3001 win 16384   Option(s): NOP NOP NOP AccECN0(e0b=3001)
 %#--------------------------------------------------------------------------------------------------------------
+%# The client gets no CE mark, so the ACE field and the options of the server agree, and reading the options changes
+%# no segment. They change only the byte counters of the client, which STATUS prints as Linux tcpi_delivered_e0_bytes,
+%# tcpi_delivered_ce_bytes and tcpi_delivered_e1_bytes (tcp.c:4357-4359; TcpCommand.msg:439-448). A client that read
+%# the options would count 3000 bytes: the field of the last option, AccECN0(e0b=3001), less the initial value 1 of
+%# the counter (rfc9768.txt:1155-1157, 1781-1788; Linux include/net/tcp.h:1077). The client ignores them: Linux
+%# changes the counters only in tcp_accecn_process_option() (tcp_input.c:420, 452), which returns at once after a
+%# zeroed option (tcp_input.c:401-402), so all three keep the zeros of a new socket (sock.c:2308, 2249-2250).
 %contains: stdout
-AccECN option with a zeroed EE0B or EE1B field: the AccECN options are ignored
-%#--------------------------------------------------------------------------------------------------------------
-%not-contains: stdout
-AccECN option: delivered bytes
+STATUS: deliveredE0Bytes=0 deliveredCeBytes=0 deliveredE1Bytes=0
 %#--------------------------------------------------------------------------------------------------------------
 %postrun-command: grep "undisposed object:" test.out > test_undisposed.out || true
 %not-contains: test_undisposed.out
