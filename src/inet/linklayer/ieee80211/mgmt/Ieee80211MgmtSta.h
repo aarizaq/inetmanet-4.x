@@ -106,6 +106,9 @@ class INET_API Ieee80211MgmtSta : public Ieee80211MgmtBase
     struct AssociatedApInfo : public ApInfo {
         int receiveSequence;
         cMessage *beaconTimeoutMsg;
+        Hz operatingWidth = Hz(0);
+        int operatingChannel = -1;
+        int secondaryChannelOffset = 0;
 
         AssociatedApInfo() : ApInfo() { receiveSequence = 0; beaconTimeoutMsg = nullptr; }
     };
@@ -165,6 +168,8 @@ class INET_API Ieee80211MgmtSta : public Ieee80211MgmtBase
 
     /** Utility function: switches to the given radio channel. */
     virtual void changeChannel(int channelNum);
+    void changeChannel(int channelNum, Hz operatingWidth, int secondaryChannelOffset = 0);
+    void tuneAssociatedHtOperation(const Ieee80211HtOperation *operation);
 
     /** Stores AP info received in a beacon or probe response */
     virtual bool storeAPInfo(Packet *packet, const Ptr<const Ieee80211MgmtHeader>& header, const Ptr<const Ieee80211BeaconFrame>& body);

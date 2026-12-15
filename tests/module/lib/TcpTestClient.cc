@@ -10,8 +10,12 @@
 
 #include "inet/common/INETDefs.h"
 
+#include <map>
+
 #include "inet/common/packet/Packet.h"
 #include "inet/common/packet/chunk/ByteCountChunk.h"
+#include "inet/common/packet/chunk/BytesChunk.h"
+#include "inet/common/socket/SocketTag_m.h"
 #include "inet/transportlayer/contract/tcp/TcpCommand_m.h"
 #include "inet/transportlayer/contract/tcp/TcpSendEorTag_m.h"
 #include "inet/transportlayer/contract/tcp/TcpSendMoreTag_m.h"
@@ -46,29 +50,81 @@ class INET_API TcpTestClient : public cSimpleModule
     Commands rcvBufCommands; // when to set SO_RCVBUF, and its value
     Commands synRetriesCommands; // when to set TCP_SYNCNT, and its value
     std::list<std::pair<std::string, std::string>> tcpParCommands; // tcpParScript: the parameters to set, in time order
-    static const int NUM_EXTRA = 2; // the optional second and third connection (tOpen2, tOpen3)
+    static const int NUM_EXTRA = 3; // the optional second, third and fourth connection (tOpen2, tOpen3, tOpen4)
     Commands extraCommands[NUM_EXTRA]; // the SEND of each extra connection
 
     enum { TEST_OPEN, TEST_SEND, TEST_CLOSE, TEST_ABORT, TEST_STATUS, TEST_READ, TEST_WRITER_BLOCKED, TEST_KEEPALIVE, TEST_NODELAY, TEST_MAXSEG, TEST_PATHMTU, TEST_CORK, TEST_RCVBUF, TEST_SYN_RETRIES, TEST_TCP_PAR, TEST_NOTSENT_LOWAT, TEST_OPEN_EXTRA, TEST_SEND_EXTRA = TEST_OPEN_EXTRA + NUM_EXTRA };
 
     int ctr;
 
+    // logSocketStatus: the callback of the first socket. It logs a line when the socket passes a STATUS reply to it,
+    // which TcpSocket::processMessage() does only for a reply whose SocketInd tag names this socket; for each other
+    // indication it does what processMessage() does without a callback. Declared before the socket, so that it
+    // outlives the socket, whose destructor calls socketDeleted().
+    class SocketStatusCallback : public TcpSocket::ICallback
+    {
+      public:
+        TcpTestClient *owner = nullptr;
+        virtual void socketDataArrived(TcpSocket *socket, Packet *packet, bool urgent) override { delete packet; }
+        virtual void socketAvailable(TcpSocket *socket, TcpAvailableInfo *availableInfo) override
+        {
+            socket->accept(availableInfo->getNewSocketId());
+        }
+        virtual void socketEstablished(TcpSocket *socket) override {}
+        virtual void socketPeerClosed(TcpSocket *socket) override {}
+        virtual void socketClosed(TcpSocket *socket) override {}
+        virtual void socketFailure(TcpSocket *socket, int code) override {}
+        virtual void socketStatusArrived(TcpSocket *socket, TcpStatusInfo *status) override
+        {
+            owner->printSocketStatus(status);
+        }
+        virtual void socketDeleted(TcpSocket *socket) override {}
+    };
+    SocketStatusCallback socketStatusCallback;
+
     TcpSocket socket;
-    TcpSocket extraSockets[NUM_EXTRA];
+    TcpSocket extraSockets[NUM_EXTRA - 1]; // the second and the third connection
+    // the fourth connection: initialize() makes it only when tOpen4 asks for it, because the constructor of a
+    // TcpSocket draws a unique number, and a third member would move the IDs of the sockets of the other modules
+    TcpSocket *fourthSocket = nullptr;
+    // fork=true: the first connection that the listener forks, from its TCP_I_ESTABLISHED on; the SENDs of the
+    // first connection go on it, because a listening socket sends no data (a pointer, because the constructor of
+    // an empty TcpSocket draws a unique number, which would move the IDs of the later sockets)
+    TcpSocket *acceptedSocket = nullptr;
 
     // statistics
     int64_t rcvdBytes;
     int rcvdPackets;
 
+    // the content of the stream (dataTransferMode "bytestream" and checkContent)
+    bool sendContent = false;
+    bool checkContentEnabled = false;
+    int64_t sendOffset = 0; // the stream offset of the next byte that the first connection sends
+    int64_t extraSendOffsets[NUM_EXTRA] = {};
+    std::map<int, int64_t> receiveOffsets; // the stream offset of the next byte of each connection, by socket id
+    int64_t checkedBytes = 0;
+    int64_t wrongBytes = 0;
+    int64_t firstWrongOffset = -1;
+
   protected:
+    static uint8_t getContentByte(int64_t offset);
+    Ptr<const Chunk> makePayload(int numBytes, int64_t& offset);
+    void checkReceivedContent(Packet *packet);
     void parseScript(const char *script, Commands& commands);
     void parseStatusRequestScript(const char *script);
     void printStatus(TcpStatusInfo *status);
+    void printSocketStatus(TcpStatusInfo *status);
     std::string makeMsgName();
     void handleSelfMessage(cMessage *msg);
     void scheduleNextSend();
     void scheduleNextExtraSend(int i);
     cPar& extraPar(const char *name, int i) { return par((name + std::to_string(i + 2)).c_str()); }
+    TcpSocket& getExtraSocket(int i) { return i < NUM_EXTRA - 1 ? extraSockets[i] : *fourthSocket; }
+    bool isForkingListener() { return !par("active").boolValue() && par("fork").boolValue(); }
+    TcpSocket& getSendSocket();
+
+  public:
+    virtual ~TcpTestClient() { delete acceptedSocket; delete fourthSocket; }
 
   protected:
     virtual void initialize();
@@ -168,12 +224,84 @@ void TcpTestClient::printStatus(TcpStatusInfo *status)
     EV_INFO << "STATUS: skRcvbuf=" << status->getSkRcvbuf() << " sndbufLimited=" << status->getSndbufLimited() << "\n";
     EV_INFO << "STATUS: lastDataRecvTime=" << status->getLastDataRecvTime() << "\n";
     EV_INFO << "STATUS: rcvRtt=" << status->getRcvRtt() << " rcvSpace=" << status->getRcvSpace() << "\n";
+    // the AccECN counters of the sender: the payload bytes that the peer reports as delivered with ECT(0), CE and
+    // ECT(1), as Linux tcpi_delivered_e0_bytes, tcpi_delivered_ce_bytes and tcpi_delivered_e1_bytes, and the CE-marked
+    // packets that the peer reports, s.cep less its initial value 5, as Linux tcpi_delivered_ce; 0 without AccECN
+    // (TcpCommand.msg). The packet counter goes last, so that a pin of the three byte counters stays a prefix.
+    EV_INFO << "STATUS: deliveredE0Bytes=" << status->getDeliveredE0Bytes() << " deliveredCeBytes=" << status->getDeliveredCeBytes()
+            << " deliveredE1Bytes=" << status->getDeliveredE1Bytes() << " deliveredCePkts=" << status->getDeliveredCePkts() << "\n";
+    // the congestion window and the slow start threshold in bytes, as Linux tcpi_snd_cwnd and tcpi_snd_ssthresh give
+    // them in segments; 4294967295 for a flavour without the value (TcpCommand.msg)
+    EV_INFO << "STATUS: cwnd=" << status->getCwnd() << " ssthresh=" << status->getSsthresh() << "\n";
+    // the reordering degree in segments, as Linux tcpi_reordering
+    EV_INFO << "STATUS: reordering=" << status->getReordering() << "\n";
+    // the state of the connection, as Linux tcpi_state; the last line of the block
+    EV_INFO << "STATUS: state=" << status->getStateName() << "\n";
+}
+
+void TcpTestClient::printSocketStatus(TcpStatusInfo *status)
+{
+    EV_INFO_C("testing") << getFullName() << ": the socket got the STATUS reply, state=" << status->getStateName() << "\n";
+}
+
+TcpSocket& TcpTestClient::getSendSocket()
+{
+    if (!isForkingListener())
+        return socket;
+    if (acceptedSocket == nullptr)
+        throw cRuntimeError("fork=true: a SEND at %s, before the listener forked a connection", simTime().str().c_str());
+    return *acceptedSocket;
+}
+
+uint8_t TcpTestClient::getContentByte(int64_t offset)
+{
+    // the low byte of the splitmix64 mix of the stream offset: a fixed byte for each offset, with no short period, so
+    // a byte that arrives at the wrong offset (a reordering, a duplicate or a lost byte) is wrong with a probability
+    // of 255/256
+    uint64_t z = (uint64_t)offset + 0x9e3779b97f4a7c15ULL;
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+    z = z ^ (z >> 31);
+    return (uint8_t)z;
+}
+
+Ptr<const Chunk> TcpTestClient::makePayload(int numBytes, int64_t& offset)
+{
+    if (!sendContent)
+        return makeShared<ByteCountChunk>(B(numBytes));
+    std::vector<uint8_t> bytes(numBytes);
+    for (int i = 0; i < numBytes; i++)
+        bytes[i] = getContentByte(offset + i);
+    offset += numBytes;
+    return makeShared<BytesChunk>(bytes);
+}
+
+void TcpTestClient::checkReceivedContent(Packet *packet)
+{
+    int64_t& offset = receiveOffsets[packet->getTag<SocketInd>()->getSocketId()];
+    const auto& bytes = packet->peekDataAsBytes();
+    int64_t length = bytes->getChunkLength().get<B>();
+    for (int64_t i = 0; i < length; i++) {
+        if (bytes->getByte(i) != getContentByte(offset + i)) {
+            if (wrongBytes == 0)
+                firstWrongOffset = offset + i;
+            wrongBytes++;
+        }
+    }
+    checkedBytes += length;
+    offset += length;
 }
 
 void TcpTestClient::initialize()
 {
     rcvdBytes = 0;
     rcvdPackets = 0;
+
+    std::string dataTransferMode = par("dataTransferMode").stdstringValue();
+    if (dataTransferMode == "object")
+        throw cRuntimeError("dataTransferMode \"object\" is not supported: TCP delivers a byte stream (RFC 9293 section 2.2)");
+    sendContent = dataTransferMode == "bytestream";
+    checkContentEnabled = par("checkContent");
 
     // parameters
     simtime_t tOpen = par("tOpen");
@@ -246,6 +374,10 @@ void TcpTestClient::initialize()
     for (int i = 0; i < NUM_EXTRA; i++) {
         simtime_t tOpenExtra = extraPar("tOpen", i);
         if (tOpenExtra >= SIMTIME_ZERO) {
+            if (i == NUM_EXTRA - 1) {
+                fourthSocket = new TcpSocket();
+                fourthSocket->setOutputGate(gate("socketOut"));
+            }
             Command extraCmd;
             extraCmd.tSend = extraPar("tSend", i);
             extraCmd.numBytes = extraPar("sendBytes", i);
@@ -269,6 +401,8 @@ void TcpTestClient::handleMessage(cMessage *msg)
     {
         rcvdPackets++;
         rcvdBytes += PK(msg)->getByteLength();
+        if (checkContentEnabled)
+            checkReceivedContent(check_and_cast<Packet *>(msg));
         if (par("logData")) {
             const auto& bytes = check_and_cast<Packet *>(msg)->peekDataAsBytes();
             EV_INFO << "received data:";
@@ -298,10 +432,23 @@ void TcpTestClient::handleMessage(cMessage *msg)
             return;
         }
     }
-    if (socket.belongsToSocket(msg))
+    if (fourthSocket != nullptr && fourthSocket->belongsToSocket(msg)) {
+        fourthSocket->processMessage(msg);
+        return;
+    }
+    if (socket.belongsToSocket(msg)) {
         socket.processMessage(msg);
+        return;
+    }
+    // a connection that the listener forked (fork=true): the first one that gets established keeps a socket
+    if (isForkingListener() && acceptedSocket == nullptr && msg->getKind() == TCP_I_ESTABLISHED) {
+        acceptedSocket = new TcpSocket(msg);
+        acceptedSocket->setOutputGate(gate("socketOut"));
+    }
+    if (acceptedSocket != nullptr && acceptedSocket->belongsToSocket(msg))
+        acceptedSocket->processMessage(msg);
     else
-        delete msg; // a connection that the listener forked (fork=true): the received bytes are counted above
+        delete msg; // another connection that the listener forked: the received bytes are counted above
 }
 
 void TcpTestClient::handleSelfMessage(cMessage *msg)
@@ -321,6 +468,11 @@ void TcpTestClient::handleSelfMessage(cMessage *msg)
             socket.setAdvertisedWindow(par("socketAdvertisedWindow"));
             socket.setReceiveBufferSize(par("socketReceiveBufferSize"));
             socket.setSynRetries(par("socketSynRetries"));
+            socket.setTCPAlgorithmClass(par("tcpAlgorithmClass").stringValue());
+            if (par("logSocketStatus").boolValue()) {
+                socketStatusCallback.owner = this;
+                socket.setCallback(&socketStatusCallback);
+            }
 
             if (par("active"))
                 socket.connect(L3Address(connectAddress), connectPort, par("fastOpen"));
@@ -340,9 +492,9 @@ void TcpTestClient::handleSelfMessage(cMessage *msg)
         }
         case TEST_SEND:
             if (par("zerocopy"))
-                socket.sendZerocopy(check_and_cast<Packet *>(msg));
+                getSendSocket().sendZerocopy(check_and_cast<Packet *>(msg));
             else
-                socket.send(check_and_cast<Packet *>(msg));
+                getSendSocket().send(check_and_cast<Packet *>(msg));
             scheduleNextSend();
             break;
         case TEST_CLOSE:
@@ -422,18 +574,20 @@ void TcpTestClient::handleSelfMessage(cMessage *msg)
                 int i = msg->getKind() - TEST_OPEN_EXTRA;
                 const char *localAddress = par("localAddress");
                 const char *connectAddress = *extraPar("connectAddress", i).stringValue() ? extraPar("connectAddress", i).stringValue() : par("connectAddress").stringValue();
-                extraSockets[i].bind(*localAddress ? L3Address(localAddress) : L3Address(), extraPar("localPort", i));
-                extraSockets[i].setAutoRead(par("autoRead"));
+                int connectPort = extraPar("connectPort", i).intValue() >= 0 ? extraPar("connectPort", i).intValue() : par("connectPort").intValue();
+                TcpSocket& extraSocket = getExtraSocket(i);
+                extraSocket.bind(*localAddress ? L3Address(localAddress) : L3Address(), extraPar("localPort", i));
+                extraSocket.setAutoRead(par("autoRead"));
                 if (extraPar("active", i))
-                    extraSockets[i].connect(L3Address(connectAddress), par("connectPort"), extraPar("fastOpen", i));
+                    extraSocket.connect(L3Address(connectAddress), connectPort, extraPar("fastOpen", i));
                 else
-                    extraSockets[i].listenOnce();
+                    extraSocket.listenOnce();
                 scheduleNextExtraSend(i);
                 delete msg;
             }
             else if (msg->getKind() >= TEST_SEND_EXTRA && msg->getKind() < TEST_SEND_EXTRA + NUM_EXTRA) {
                 int i = msg->getKind() - TEST_SEND_EXTRA;
-                extraSockets[i].send(check_and_cast<Packet *>(msg));
+                getExtraSocket(i).send(check_and_cast<Packet *>(msg));
                 scheduleNextExtraSend(i);
             }
             else
@@ -450,7 +604,7 @@ void TcpTestClient::scheduleNextSend()
     commands.pop_front();
     Packet *msg = new Packet(makeMsgName().c_str(), TEST_SEND);
     if (cmd.numBytes > 0) // a SEND of 0 bytes is a packet without content
-        msg->insertAtBack(makeShared<ByteCountChunk>(B(cmd.numBytes)));
+        msg->insertAtBack(makePayload(cmd.numBytes, sendOffset));
     if (cmd.more)
         msg->addTag<TcpSendMoreReq>();
     if (cmd.eor)
@@ -465,13 +619,19 @@ void TcpTestClient::scheduleNextExtraSend(int i)
     Command cmd = extraCommands[i].front();
     extraCommands[i].pop_front();
     Packet *msg = new Packet(makeMsgName().c_str(), TEST_SEND_EXTRA + i);
-    msg->insertAtBack(makeShared<ByteCountChunk>(B(cmd.numBytes)));
+    msg->insertAtBack(makePayload(cmd.numBytes, extraSendOffsets[i]));
     scheduleAt(cmd.tSend, msg);
 }
 
 void TcpTestClient::finish()
 {
     EV << getFullPath() << ": received " << rcvdBytes << " bytes in " << rcvdPackets << " packets\n";
+    if (checkContentEnabled) {
+        EV << getFullPath() << ": checked the content of " << checkedBytes << " bytes, " << wrongBytes << " wrong";
+        if (wrongBytes > 0)
+            EV << ", the first at stream offset " << firstWrongOffset;
+        EV << "\n";
+    }
 }
 
 } // namespace inet

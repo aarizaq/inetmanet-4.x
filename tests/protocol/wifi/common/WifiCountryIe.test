@@ -1,11 +1,13 @@
-%# expected-result: FAIL
 %description:
-Observe a Beacon containing Country (element ID 7). The current model preserves
-unknown received elements but does not generate a Country element in its Beacons.
+Deferred Country element presence probe of a serialized AP Beacon. AP
+management has no regulatory-domain configuration or Country element
+generation path. This open BSS fixture does not establish a condition
+that requires a Country element.
 
 %file: WifiCountryIe.cc
 
 #include "WifiTestSupport.h"
+#include "inet/common/MemoryOutputStream.h"
 
 namespace inet {
 namespace protocoltest {
@@ -15,8 +17,39 @@ Define_ProtocolTest(wifi_country_ie)
     return ProtocolTest("wifi_country_ie")
         .once(on("ap.wlan[0].mac").signal("packetSentToLower")
                   .filterPacket("ieee80211mac.type == 8")
-                  .filterEvent([](const MatchContext& c) { return hasManagementElement(c.event, 7); })
-                  .describe("a Beacon containing a Country IE").within(2.5));
+                  .assertEvent([](const MatchContext& c) {
+                      auto beacon = managementBody<ieee80211::Ieee80211BeaconFrame>(c.event);
+                      ASSERT(beacon != nullptr);
+                      MemoryOutputStream stream;
+                      Chunk::serialize(stream, beacon);
+                      const auto& bytes = stream.getData();
+                      constexpr size_t fixedBeaconFieldsLength = 12; // Timestamp, interval, capability information.
+                      ASSERT(bytes.size() >= fixedBeaconFieldsLength);
+                      for (size_t i = fixedBeaconFieldsLength; i + 2 <= bytes.size(); ) {
+                          size_t length = bytes[i + 1];
+                          size_t elementStart = i + 2;
+                          size_t elementEnd = elementStart + length;
+                          ASSERT(elementEnd <= bytes.size());
+                          if (bytes[i] == 7) {
+                              // IEEE Std 802.11-2024, 9.4.2.7 and Annex C (dot11CountryString).
+                              constexpr size_t countryStringLength = 3;
+                              constexpr size_t tripletLength = 3;
+                              ASSERT(length >= countryStringLength + tripletLength && length % 2 == 0);
+                              size_t padding = (length - countryStringLength) % tripletLength;
+                              auto environment = bytes[elementStart + 2];
+                              bool operatingClassTable = 1 <= environment && environment <= 6; // Annex E, Tables E-1 through E-6.
+                              bool noncountry = bytes[elementStart] == 'X' && bytes[elementStart + 1] == 'X' && environment == 'X';
+                              ASSERT(bytes[elementStart] >= 'A' && bytes[elementStart] <= 'Z' &&
+                                     bytes[elementStart + 1] >= 'A' && bytes[elementStart + 1] <= 'Z' &&
+                                     (environment == ' ' || environment == 'O' || environment == 'I' || operatingClassTable || noncountry) &&
+                                     (padding == 0 || (padding == 1 && bytes[elementEnd - 1] == 0)));
+                              return true;
+                          }
+                          i = elementEnd;
+                      }
+                      return false;
+                  })
+                  .describe("an AP Beacon serializes a Country String and complete regulatory triplets").within(2.5));
 }
 
 } // namespace protocoltest
@@ -29,5 +62,4 @@ Define_ProtocolTest(wifi_country_ie)
 include ../../ini/_a.ini
 include ../../ini/_base.ini
 
-%contains: stdout
-PROTOCOLTEST wifi_country_ie: PASS
+%postrun-command: python3 ../../check_feature_probe.py wifi_country_ie "assertion failed for step 0" "the predicate does not hold"

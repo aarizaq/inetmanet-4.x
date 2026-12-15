@@ -3,20 +3,60 @@ Open-system Authentication: STA sends Auth (type 11) then receives Auth (type 11
 
 %file: WifiAuthOpen.cc
 
-#include "ProtocolTest.h"
+#include "WifiTestSupport.h"
+#include "inet/linklayer/ieee80211/mgmt/Ieee80211Primitives_m.h"
 
 namespace inet {
 namespace protocoltest {
+
+static bool hasOpenSystemAlgorithm(const PacketEvent& e)
+{
+    auto header = e.packet->peekAtFront<ieee80211::Ieee80211MgmtHeader>();
+    auto octets = e.packet->peekDataAt<BytesChunk>(header->getChunkLength(), B(2))->getBytes();
+    return octets == std::vector<uint8_t>{0, 0};
+}
 
 Define_ProtocolTest(wifi_auth_open)
 {
     return ProtocolTest("wifi_auth_open")
         .once(on("sta1.wlan[0].mac").signal("packetSentToLower")
                   .filterPacket("ieee80211mac.type == 11")
+                  .assertEvent([](const MatchContext& c) {
+                      auto header = c.event.packet->peekAtFront<ieee80211::Ieee80211MgmtHeader>();
+                      auto body = managementBody<ieee80211::Ieee80211AuthenticationFrame>(c.event);
+                      return header->getTransmitterAddress() == MacAddress("02:00:00:00:00:11") &&
+                             header->getReceiverAddress() == MacAddress("02:00:00:00:00:01") &&
+                             body && body->getSequenceNumber() == 1 && !body->isLast() && hasOpenSystemAlgorithm(c.event);
+                  })
+                  .capture("authRequestTree", [](const PacketEvent& e) { return cValue(e.treeId); })
                   .describe("an Authentication request from STA").within(2.0))
+        .once(on("ap.wlan[0].mac").signal("packetReceivedFromLower")
+                  .filterEvent([](const MatchContext& c) { return c.event.treeId == c.get("authRequestTree").intValue(); })
+                  .assertEvent([](const MatchContext& c) { return !c.event.packet->hasBitError(); })
+                  .describe("the AP receives that Authentication request").within(0.01))
+        .once(on("ap.wlan[0].mac").signal("packetSentToLower")
+                  .filterPacket("ieee80211mac.type == 11")
+                  .assertEvent([](const MatchContext& c) {
+                      auto header = c.event.packet->peekAtFront<ieee80211::Ieee80211MgmtHeader>();
+                      auto body = managementBody<ieee80211::Ieee80211AuthenticationFrame>(c.event);
+                      return header->getTransmitterAddress() == MacAddress("02:00:00:00:00:01") &&
+                             header->getReceiverAddress() == MacAddress("02:00:00:00:00:11") &&
+                             body && body->getSequenceNumber() == 2 && body->isLast() &&
+                             body->getStatusCode() == ieee80211::SC_SUCCESSFUL && hasOpenSystemAlgorithm(c.event);
+                  })
+                  .capture("authResponseTree", [](const PacketEvent& e) { return cValue(e.treeId); })
+                  .describe("an Authentication response from AP").within(2.0))
         .once(on("sta1.wlan[0].mac").signal("packetReceivedFromLower")
                   .filterPacket("ieee80211mac.type == 11")
-                  .describe("an Authentication response from AP").within(2.0));
+                  .assertEvent([](const MatchContext& c) {
+                      auto header = c.event.packet->peekAtFront<ieee80211::Ieee80211MgmtHeader>();
+                      return c.event.treeId == c.get("authResponseTree").intValue() && !c.event.packet->hasBitError() &&
+                             header->getTransmitterAddress() == MacAddress("02:00:00:00:00:01") &&
+                             header->getReceiverAddress() == MacAddress("02:00:00:00:00:11");
+                  })
+                  .describe("the STA receives the AP's Authentication response").within(0.01))
+        .once(on("sta1.wlan[0].agent").signal("acceptConfirm").filterValue(ieee80211::PR_AUTHENTICATE_CONFIRM)
+                  .describe("the STA accepts Open System authentication").within(0.01));
 }
 
 } // namespace protocoltest
@@ -26,6 +66,9 @@ Define_ProtocolTest(wifi_auth_open)
 
 [General]
 *.tester.testName = "wifi_auth_open"
+*.ap.wlan[*].mgmt.numAuthSteps = 2
+*.ap.wlan[*].address = "02:00:00:00:00:01"
+*.sta1.wlan[*].address = "02:00:00:00:00:11"
 include ../../ini/_ac.ini
 include ../../ini/_base.ini
 

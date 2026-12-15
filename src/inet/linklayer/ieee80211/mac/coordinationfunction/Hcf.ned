@@ -32,11 +32,12 @@ module Hcf extends Module like IHcf
         string blockAckVariant = default("compressed"); // Compressed requires usable HT state. Select Basic explicitly for historical compatibility.
         int basicBlockAckReqRetryLimit = default(2); // Maximum retransmissions of an unanswered Basic BAR in fresh TXOPs.
         double basicBlockAckReqMaxDelay @unit(s) = default(0s); // Set a positive value to wait for a Basic Block Ack batch across TXOPs.
+        double basicPostBarResponseRoundTripTimeBound @unit(s) = default(0s); // Outbound and return propagation allowance for a Basic BAR that reserves successor DATA.
         bool basicBlockAckAirtimeUrgency = default(false); // At an expiry boundary, admit a ready fragment if its feedback also fits.
         double basicBlockAckIdleGrace @unit(s) = default(0s); // Originator grace period before completed Basic transfer teardown.
         double zeroLimitBasicBlockAckAirtimeBound @unit(s) = default(0s); // Basic Block Ack reply PPDU airtime bound for zero-limit multiple protection. Zero uses the longest reply in the local mode set.
         double zeroLimitFragmentRoundTripTime @unit(s) = default(0s); // Propagation allowance per response in a multiple-protection fragment burst.
-        double multipleProtectionResponseAirtimeBound @unit(s) = default(0s); // ACK/CTS PPDU airtime bound for positive-limit multiple protection with Block Ack disabled or Compressed falling back to unprepared Normal Ack. Zero uses the longest response in the local mode set.
+        double multipleProtectionResponseAirtimeBound @unit(s) = default(0s); // ACK/CTS PPDU airtime bound for positive-limit multiple protection with Block Ack disabled, Compressed falling back to unprepared Normal Ack, or Basic opening with RTS/CTS. Zero uses the longest response in the local mode set.
         double multipleProtectionResponseRoundTripTimeBound @unit(s) = default(0s); // Outbound plus return propagation bound for those ACK/CTS exchanges and prepared Compressed DATA exchanges under positive-limit multiple protection. Zero assumes nominal timing.
 
         string rxModule;

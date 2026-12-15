@@ -3,6 +3,7 @@ A CTS that no exchange waits for has no effect, also at a QoS station. The test 
 
 %file: WifiLateCtsQos.cc
 #include "WifiTestSupport.h"
+#include "WifiUdpPayloadTestSupport.h"
 
 namespace inet {
 namespace protocoltest {
@@ -15,30 +16,61 @@ Define_ProtocolTest(wifi_late_cts_qos)
     return ProtocolTest("wifi_late_cts_qos")
         .intercept(tap("radioMedium").from("ap").filterPacket("ieee80211mac.type == 28").nth(1).duplicate(0.002)
                      .describe("the first CTS of the AP, and one copy 2 ms later"))
-        .meanwhile(exactlyTimes(1, on("sta2.udp").signal("packetSentToUpper")
-                                    .describe("a datagram from UDP of sta2 to the application").within(2.5)))
+        .once(on("sta1.udp").signal("packetSentToLower").capture("payloadId", captureUdpPayload)
+                  .describe("sta1 submits the selected UDP datagram").within(2))
+        .meanwhile(exactlyTimes(1, on("sta2.udp").signal("packetSentToUpper").filterEvent(isSelectedUdpPayload)
+                                    .describe("one delivery of the selected datagram").within(1.5)))
         .once(on("sta1.wlan[0].mac").signal("packetSentToLower").filterPacket("ieee80211mac.type == 27")
                   .capture("sta1", transmitterOf)
+                  .capture("rtsTree", [](const PacketEvent& e) { return cValue(e.treeId); })
                   .describe("sta1 sends an RTS for its DATA frame").within(2))
+        .once(on("ap.wlan[0].mac").signal("packetReceivedFromLower").filterPacket("ieee80211mac.type == 27")
+                  .assertEvent([](const MatchContext& c) {
+                      return c.event.treeId == c.get("rtsTree").intValue() && !c.event.packet->hasBitError();
+                  }).describe("the AP receives that RTS").within(0.001))
+        .once(on("ap.wlan[0].mac").signal("packetSentToLower")
+                  .filterPacket("ieee80211mac.type == 28 && ieee80211mac.receiverAddress.getInt() == {sta1}")
+                  .capture("ctsTree", [](const PacketEvent& e) { return cValue(e.treeId); })
+                  .describe("the AP sends a CTS to the RTS originator").within(0.001))
         .once(on("sta1.wlan[0].mac").signal("packetReceivedFromLower")
                   .filterPacket("ieee80211mac.type == 28 && ieee80211mac.receiverAddress.getInt() == {sta1}")
+                  .assertEvent([](const MatchContext& c) {
+                      return c.event.treeId == c.get("ctsTree").intValue() && !c.event.packet->hasBitError();
+                  })
+                  .capture("ctsArrival", [](const PacketEvent& e) { return cValue(e.time.raw()); })
                   .describe("the CTS of the AP at sta1").within(0.001))
         .once(on("sta1.wlan[0].mac").signal("packetSentToLower").filterPacket("ieee80211mac.type == 40")
+                  .capture("dataTree", [](const PacketEvent& e) { return cValue(e.treeId); })
                   .describe("sta1 sends the DATA frame").within(0.001))
+        .once(on("ap.wlan[0].mac").signal("packetReceivedFromLower").filterPacket("ieee80211mac.type == 40")
+                  .assertEvent([](const MatchContext& c) {
+                      return c.event.treeId == c.get("dataTree").intValue() && !c.event.packet->hasBitError();
+                  }).describe("the AP receives the selected DATA").within(0.001))
+        .once(on("ap.wlan[0].mac").signal("packetSentToLower")
+                  .filterPacket("ieee80211mac.type == 29 && ieee80211mac.receiverAddress.getInt() == {sta1}")
+                  .capture("ackTree", [](const PacketEvent& e) { return cValue(e.treeId); })
+                  .describe("the AP sends an ACK for the selected DATA").within(0.001))
+        .once(on("sta1.wlan[0].mac").signal("packetReceivedFromLower")
+                  .filterPacket("ieee80211mac.type == 29 && ieee80211mac.receiverAddress.getInt() == {sta1}")
+                  .assertEvent([](const MatchContext& c) {
+                      return c.event.treeId == c.get("ackTree").intValue() && !c.event.packet->hasBitError();
+                  })
+                  .describe("the DATA exchange reaches its ACK").within(0.001))
         .once(on("sta1.wlan[0].mac").signal("packetReceivedFromLower")
                   .filterPacket("ieee80211mac.type == 28 && ieee80211mac.receiverAddress.getInt() == {sta1}")
+                  .assertEvent([](const MatchContext& c) {
+                      return c.event.treeId == c.get("ctsTree").intValue() && !c.event.packet->hasBitError() &&
+                          c.event.time.raw() - c.get("ctsArrival").intValue() == SimTime(2, SIMTIME_MS).raw();
+                  })
                   .describe("the copy of the CTS at sta1, which no exchange of sta1 waits for").within(0.003))
         .never(on("sta1.wlan[0].mac").signal("packetSentToLower")
-                   .describe("a frame that sta1 sends because of the copy").within(0.01));
+                   .describe("any station MAC transmission after the late CTS in this idle fixture").within(0.01));
 }
 } // namespace protocoltest
 } // namespace inet
 
 %inifile: test.ini
 [General]
-# the log, for the line of the receiver that the test compares
-cmdenv-express-mode = false
-*.sta2.app[0].cmdenv-log-level = info
 *.tester.testName = "wifi_late_cts_qos"
 *.radioMedium.typename = "Ieee80211ScalarTapRadioMedium"
 # RTS/CTS for the DATA frames only: the management frames are shorter.
@@ -49,6 +81,3 @@ include ../../ini/_base.ini
 
 %contains: stdout
 PROTOCOLTEST wifi_late_cts_qos: PASS
-
-%contains: stdout
-WifiInfraNetwork.sta2.app[0]: received 1 packets

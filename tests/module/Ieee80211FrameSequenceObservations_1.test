@@ -1,7 +1,7 @@
 %description:
 Check start and finish order through the production frame sequence handler.
 Check empty first preparation and first transmit refusal with empty history.
-Check refusal after a completed DATA/ACK exchange without a failed-frame callback.
+Check refusal after injected DATA completion and matching ACK callbacks at the frame-sequence handler.
 
 %file: Observations.cc
 // Author: Miguel González-López
@@ -38,12 +38,17 @@ class ObservationSequence : public IFrameSequence {
 };
 class ObservationTest : public cSimpleModule, public IFrameSequenceHandler::ICallback {
   public:
+    ObservationTest() : cSimpleModule(65536) {}
     FrameSequenceHandler handler;
     int kind = 0;
     int starts = 0;
     int finishes = 0;
     int submissions = 0;
     int timers = 0;
+    int transmittedCallbacks = 0;
+    int receivedCallbacks = 0;
+    Packet *submittedData = nullptr;
+    Packet *injectedAck = nullptr;
     FrameSequenceDurationFilter durationFilter;
     FrameSequenceNumPacketsFilter countFilter;
     ObservationValue *durationValue = new ObservationValue();
@@ -55,16 +60,19 @@ class ObservationTest : public cSimpleModule, public IFrameSequenceHandler::ICal
         ASSERT(starts == finishes);
         starts++;
     }
-    bool transmitFrame(Packet *, simtime_t) override {
+    bool transmitFrame(Packet *packet, simtime_t) override {
         ASSERT(starts == finishes + 1);
         submissions++;
+        if (kind == 2 && submissions == 1)
+            submittedData = packet;
         return kind == 2 && submissions == 1;
     }
     void frameSequenceFinished() override {
         ASSERT(starts == finishes + 1);
         auto context = handler.getContext();
         ASSERT(context != nullptr && handler.isSequenceRunning());
-        ASSERT(context->getDuration() == SIMTIME_ZERO);
+        auto expectedDuration = kind == 2 ? SimTime(32, SIMTIME_US) : SIMTIME_ZERO;
+        ASSERT(context->getDuration() == expectedDuration);
         ASSERT(context->getNumSteps() == (kind == 2 ? 2 : 0));
         if (kind == 2) {
             ASSERT(dynamic_cast<ReceiveStep *>(context->getLastStep()) != nullptr);
@@ -72,23 +80,32 @@ class ObservationTest : public cSimpleModule, public IFrameSequenceHandler::ICal
         }
         else
             ASSERT(context->getLastStep() == nullptr);
+        ASSERT(durationValue->calls == finishes && countValue->calls == finishes);
         durationFilter.receiveSignal(nullptr, simTime(), const_cast<FrameSequenceContext *>(context), nullptr);
         countFilter.receiveSignal(nullptr, simTime(), const_cast<FrameSequenceContext *>(context), nullptr);
-        ASSERT(durationValue->value == 0);
+        ASSERT(durationValue->calls == finishes + 1 && countValue->calls == finishes + 1);
+        ASSERT(SimTime(durationValue->value) == expectedDuration);
         ASSERT(countValue->value == (kind == 2 ? 2 : 0));
         finishes++;
     }
-    void originatorProcessRtsProtectionFailed(Packet *) override { ASSERT(false); }
-    void originatorProcessFailedFrame(Packet *) override { ASSERT(false); }
-    void originatorProcessTransmittedFrame(Packet *) override {
-        ASSERT(kind == 2);
+    void originatorProcessRtsProtectionFailed(Packet *) override { throw cRuntimeError("Unexpected RTS failure callback"); }
+    void originatorProcessFailedFrame(Packet *) override { throw cRuntimeError("Admission refusal invoked a failed-frame callback"); }
+    void originatorProcessTransmittedFrame(Packet *packet) override {
+        if (kind != 2 || packet != submittedData || transmittedCallbacks != 0)
+            throw cRuntimeError("Completion did not identify the selected DATA exactly once");
+        transmittedCallbacks++;
         auto step = check_and_cast<TransmitStep *>(handler.getContext()->getLastStep());
         ASSERT(step->getPpduEnd() == simTime());
     }
-    void originatorProcessReceivedFrame(Packet *, Packet *) override { ASSERT(kind == 2); }
+    void originatorProcessReceivedFrame(Packet *response, Packet *packet) override {
+        if (kind != 2 || response != injectedAck || packet != submittedData || receivedCallbacks != 0 ||
+                transmittedCallbacks != 1 || response->peekAtFront<Ieee80211MacHeader>()->getType() != ST_ACK)
+            throw cRuntimeError("The handler did not pair the injected ACK with the completed DATA");
+        receivedCallbacks++;
+    }
     void scheduleStartRxTimer(simtime_t) override { ASSERT(kind == 2); timers++; }
   protected:
-    void initialize() override {
+    void activity() override {
         durationFilter.addDelegate(durationValue);
         countFilter.addDelegate(countValue);
         for (kind = 0; kind < 3; kind++) {
@@ -98,12 +115,18 @@ class ObservationTest : public cSimpleModule, public IFrameSequenceHandler::ICal
             handler.startFrameSequence(new ObservationSequence(kind), context, this);
             if (kind == 2) {
                 ASSERT(handler.isSequenceRunning());
-                check_and_cast<TransmitStep *>(handler.getContext()->getLastStep())->setPpduEnd(simTime());
+                check_and_cast<TransmitStep *>(handler.getContext()->getLastStep())->setPpduEnd(simTime() + SimTime(16, SIMTIME_US));
+                wait(SimTime(16, SIMTIME_US));
                 handler.transmissionComplete();
                 ASSERT(timers == 1);
-                handler.processResponse(new Packet("ACK", makeShared<Ieee80211AckFrame>()));
-                ASSERT(submissions == 2);
+                wait(SimTime(16, SIMTIME_US));
+                injectedAck = new Packet("ACK", makeShared<Ieee80211AckFrame>());
+                handler.processResponse(injectedAck);
+                if (submissions != 2 || transmittedCallbacks != 1 || receivedCallbacks != 1)
+                    throw cRuntimeError("Expected completion, one matched ACK, and one later rejected submission");
             }
+            else
+                ASSERT(submissions == kind);
             ASSERT(!handler.isSequenceRunning());
             ASSERT(handler.getContext() == nullptr);
         }

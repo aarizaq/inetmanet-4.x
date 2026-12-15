@@ -3,6 +3,8 @@ Check complete HT and rate state inside association and Beacon callbacks.
 Drive a real HT association, final AP response ACKs, and accepted Beacons.
 Check pending AP cleanup, the STA Beacon timer, changed HT state, HT removal,
 and duplicate publication. The fixture does not write MIB records.
+Controlled updates include missing and contradictory HT elements to exercise
+publication and cleanup under malformed peer advertisements.
 Run 0 checks both endpoints. Run 1 checks AP callbacks independently.
 
 %extraargs: -r 0..1
@@ -38,6 +40,8 @@ class StateCommitAp : public Ieee80211MgmtAp
         request->insertAtBack(body);
         auto header = makeShared<Ieee80211MgmtHeader>();
         header->setTransmitterAddress(peer);
+        header->setReceiverAddress(mib->address);
+        header->setAddress3(mib->address);
         bool reassociation = dynamicPtrCast<Ieee80211ReassociationRequestFrame>(body) != nullptr;
         header->setType(reassociation ? ST_REASSOCIATIONREQUEST : ST_ASSOCIATIONREQUEST);
         if (reassociation)
@@ -72,9 +76,10 @@ class StateCommitSta : public Ieee80211MgmtSta
 {
   public:
     Ptr<const Ieee80211AssociationRequestFrame> request;
-    bool hasBeaconTimer() const {
-        return assocAP.beaconTimeoutMsg != nullptr && assocAP.beaconTimeoutMsg->isScheduled() &&
-                assocAP.beaconTimeoutMsg->getArrivalTime() > simTime();
+    void checkBeaconTimer() const {
+        ASSERT(assocAP.beaconTimeoutMsg != nullptr && assocAP.beaconTimeoutMsg->isScheduled());
+        ASSERT(assocAP.beaconInterval > SIMTIME_ZERO);
+        ASSERT(assocAP.beaconTimeoutMsg->getArrivalTime() == simTime() + 3.5 * assocAP.beaconInterval);
     }
     void refresh(const MacAddress& peer, const Ptr<Ieee80211BeaconFrame>& body)
     {
@@ -199,12 +204,15 @@ class StateCommitTest : public cSimpleModule, public cListener
             apNotifications++;
         }
         else {
-            ASSERT(sta->hasBeaconTimer());
+            sta->checkBeaconTimer();
             ASSERT(mib->getBssRateSet() == *rates);
             staNotifications++;
         }
         if (controlled) {
-            ASSERT(rates->operational.legacyRates == std::set<bps>({Mbps(6)}));
+            if (isAp)
+                ASSERT(rates->operational.legacyRates == staMib->getLocalRateSet().operational.legacyRates);
+            else
+                ASSERT(rates->operational.legacyRates == std::set<bps>({Mbps(6)}));
             if (ht != nullptr)
                 ASSERT(ht->advertisedCapabilities.shortGi20 == expectedShortGi);
         }
@@ -220,8 +228,6 @@ class StateCommitTest : public cSimpleModule, public cListener
         rates.rate[0] = 6;
         rates.basicRate[0] = true;
         auto request = makeShared<Ieee80211AssociationRequestFrame>(*sta->request);
-        request->setSupportedRates(rates);
-        request->setExtendedSupportedRatesPresent(false);
         auto capabilities = staMib->localHtCapabilities;
         capabilities.shortGi20 = !capabilities.shortGi20;
         expectedShortGi = capabilities.shortGi20;
@@ -260,12 +266,12 @@ class StateCommitTest : public cSimpleModule, public cListener
                     Ieee80211ExtendedSupportedRatesElement extra;
                     if (extended) {
                         extra.numRates = 1;
-                        extra.rate[0] = selector * 0.5;
+                        extra.membershipSelector[0] = selector;
                         extra.basicRate[0] = basicBit;
                     }
                     else {
                         selectorRates.numRates = 2;
-                        selectorRates.rate[1] = selector * 0.5;
+                        selectorRates.membershipSelector[1] = selector;
                         selectorRates.basicRate[1] = basicBit;
                     }
                     selectorBeacon->setSupportedRates(selectorRates);
@@ -276,20 +282,47 @@ class StateCommitTest : public cSimpleModule, public cListener
                     selectorBeacon->setChunkLength(B(fixedLength + 2 + selectorRates.numRates + (extended ? 3 : 0)) +
                             getHtMgmtElementsLength(selectorBeacon));
                     Packet wire("SelectorBeacon", selectorBeacon);
-                    Packet decoded("DecodedBeacon", wire.peekAllAsBytes());
+                    auto encoded = wire.peekAllAsBytes();
+                    const auto& bytes = encoded->getBytes();
+                    bool foundSelector = false;
+                    for (size_t offset = 12; offset + 2 <= bytes.size();) {
+                        const auto id = bytes[offset];
+                        const auto length = bytes[offset + 1];
+                        offset += 2;
+                        if (offset + length > bytes.size())
+                            throw cRuntimeError("Truncated Beacon information element");
+                        if (id == (extended ? 50 : 1)) {
+                            const auto index = extended ? 0u : 1u;
+                            const auto expected = selector | (basicBit ? 0x80 : 0);
+                            if (foundSelector || length <= index || bytes[offset + index] != expected)
+                                throw cRuntimeError("Wrong BSS membership selector octet in the Beacon");
+                            foundSelector = true;
+                        }
+                        offset += length;
+                    }
+                    if (!foundSelector)
+                        throw cRuntimeError("The Beacon omitted the expected rates information element");
+                    Packet decoded("DecodedBeacon", encoded);
                     auto decodedBody = decoded.popAtFront<Ieee80211BeaconFrame>(wire.getTotalLength());
                     if (extended) {
-                        ASSERT(decodedBody->getExtendedSupportedRates().rate[0] == selector * 0.5);
+                        ASSERT(decodedBody->getExtendedSupportedRates().membershipSelector[0] == selector);
+                        ASSERT(decodedBody->getExtendedSupportedRates().rate[0] == 0);
                         ASSERT(decodedBody->getExtendedSupportedRates().basicRate[0] == basicBit);
                     }
                     else {
-                        ASSERT(decodedBody->getSupportedRates().rate[1] == selector * 0.5);
+                        ASSERT(decodedBody->getSupportedRates().membershipSelector[1] == selector);
+                        ASSERT(decodedBody->getSupportedRates().rate[1] == 0);
                         ASSERT(decodedBody->getSupportedRates().basicRate[1] == basicBit);
                     }
                     sta->refresh(apMib->address, makeShared<Ieee80211BeaconFrame>(*decodedBody));
                     ASSERT(staMib->getBssRateSet().supported.legacyRates == std::set<bps>({Mbps(6)}));
                     ASSERT(staMib->getBssRateSet().basic.legacyRates == std::set<bps>({Mbps(6)}));
                     ASSERT(staMib->getBssRateSet().operational.legacyRates == std::set<bps>({Mbps(6)}));
+                    const auto *peerHt = staMib->findPeerHtState(apMib->address);
+                    ASSERT(peerHt && peerHt->advertisedCapabilities.shortGi20 == expectedShortGi);
+                    const auto *peerRates = staMib->findPeerRateSet(apMib->address);
+                    ASSERT(peerRates && *peerRates == staMib->getBssRateSet());
+                    sta->checkBeaconTimer();
                     ASSERT(staNotifications == before + 1);
                 }
             }
@@ -304,13 +337,20 @@ class StateCommitTest : public cSimpleModule, public cListener
         simpleSta->renew();
         ASSERT(simpleStaNotifications == 1 && simpleApNotifications == 1);
         auto refused = makeShared<Ieee80211ReassociationRequestFrame>();
+        refused->setSSID(request->getSSID());
         refused->setCurrentAP(apMib->address);
-        refused->setSupportedRates(rates);
+        refused->setSupportedRates(request->getSupportedRates());
+        refused->setExtendedSupportedRatesPresent(request->getExtendedSupportedRatesPresent());
+        refused->setExtendedSupportedRates(request->getExtendedSupportedRates());
         auto malformed = makeHtCapabilitiesElement(staMib->localHtCapabilities);
-        malformed.maxAmpduLengthExponent = 4;
+        malformed.txMcsSetDefined = false;
+        malformed.txRxMcsSetNotEqual = true;
         refused->setHtCapabilitiesPresent(true);
         refused->setHtCapabilities(malformed);
-        refused->setChunkLength(B(10) + getHtMgmtElementsLength(refused));
+        auto extendedRateCount = refused->getExtendedSupportedRatesPresent() ?
+            2 + refused->getExtendedSupportedRates().numRates : 0;
+        refused->setChunkLength(B(14 + strlen(refused->getSSID()) + refused->getSupportedRates().numRates + extendedRateCount) +
+                                getHtMgmtElementsLength(refused));
         checkRefusal = true;
         ap->completeRequest(staMib->address, refused);
         ASSERT(ap->response->getStatusCode() == SC_UNSUP_CAP);

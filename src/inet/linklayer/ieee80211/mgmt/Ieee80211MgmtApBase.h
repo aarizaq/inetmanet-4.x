@@ -32,6 +32,8 @@ class INET_API Ieee80211MgmtApBase : public Ieee80211MgmtBase
   protected:
     cModule *radio = nullptr;
     const physicallayer::IIeee80211Band *radioBand = nullptr; // Immutable band observed via radioChannelChanged
+    Hz radioOperatingWidth = Hz(0); // Zero for a radio using configured HT operation policy.
+    int radioSecondaryChannelOffset = 0;
 
     const physicallayer::IIeee80211Band *getHtOperationBand() const;
     int getDsssParameterSetChannel() const;

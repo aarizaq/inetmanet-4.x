@@ -24,6 +24,7 @@
 #include "inet/physicallayer/wireless/ieee80211/mode/Ieee80211VhtMode.h"
 #include "inet/physicallayer/wireless/ieee80211/packetlevel/Ieee80211ControlInfo_m.h"
 #include "inet/physicallayer/wireless/ieee80211/packetlevel/Ieee80211OfdmSignalField.h"
+#include "inet/physicallayer/wireless/ieee80211/packetlevel/Ieee80211PhyHeaderSerializer.h"
 #include "inet/physicallayer/wireless/ieee80211/packetlevel/Ieee80211PhyHeader_m.h"
 #include "inet/physicallayer/wireless/ieee80211/packetlevel/Ieee80211Receiver.h"
 #include "inet/physicallayer/wireless/ieee80211/packetlevel/Ieee80211Tag_m.h"
@@ -51,9 +52,22 @@ void Ieee80211Radio::initialize(int stage)
         fcsMode = parseFcsMode(fcsModeString, true);
     }
     if (stage == INITSTAGE_PHYSICAL_LAYER) {
+        bool bondedChannel = par("bondedChannel");
+        if (bondedChannel) {
+            const_cast<Ieee80211Transmitter *>(check_and_cast<const Ieee80211Transmitter *>(transmitter))->setBondedWidthSupport(true);
+            const_cast<Ieee80211Receiver *>(check_and_cast<const Ieee80211Receiver *>(receiver))->setBondedWidthSupport(true);
+        }
         int channelNumber = par("channelNumber");
-        if (channelNumber != -1)
-            setChannelNumber(channelNumber);
+        if (channelNumber != -1) {
+            if (bondedChannel) {
+                const auto *band = Ieee80211CompliantBands::getBand(par("bandName"));
+                const char *widthString = par("channelWidth");
+                Hz width = !strcmp(widthString, "40MHz") ? MHz(40) : MHz(20);
+                setChannel(new Ieee80211Channel(band, channelNumber, width, par("secondaryChannelOffset")));
+            }
+            else
+                setChannelNumber(channelNumber);
+        }
         else {
             // Publish a channel configured directly on the transmitter as well.
             const auto *channel = check_and_cast<const Ieee80211Transmitter *>(transmitter)->getChannel();
@@ -86,8 +100,19 @@ void Ieee80211Radio::handleUpperCommand(cMessage *message)
             if (channel != nullptr)
                 setChannel(channel);
             int newChannelNumber = configureCommand->getChannelNumber();
-            if (newChannelNumber != -1)
-                setChannelNumber(newChannelNumber);
+            if (newChannelNumber != -1) {
+                Hz operatingWidth = configureCommand->getOperatingWidth();
+                if (par("bondedChannel").boolValue()) {
+                    auto ieee80211Transmitter = check_and_cast<const Ieee80211Transmitter *>(transmitter);
+                    const auto *current = ieee80211Transmitter->getChannel();
+                    const auto *activeBand = current ? current->getBand() : Ieee80211CompliantBands::getBand(par("bandName"));
+                    if (operatingWidth == Hz(0))
+                        operatingWidth = MHz(20);
+                    setChannel(new Ieee80211Channel(activeBand, newChannelNumber, operatingWidth, configureCommand->getSecondaryChannelOffset()));
+                }
+                else
+                    setChannelNumber(newChannelNumber);
+            }
         }
     }
     FlatRadioBase::handleUpperCommand(message);
@@ -133,13 +158,18 @@ void Ieee80211Radio::setChannel(const Ieee80211Channel *channel)
 {
     ASSERT(channel != nullptr);
     ASSERT(channel->getBand() != nullptr);
+    std::unique_ptr<const Ieee80211Channel> ownedChannel(channel);
+    channel->getCenterFrequencyForBandwidth(channel->getOperatingWidth(), channel->getOperatingWidth());
+    auto receiverChannel = std::make_unique<Ieee80211Channel>(channel->getBand(), channel->getChannelNumber(),
+            channel->getOperatingWidth(), channel->getSecondaryChannelOffset());
     Ieee80211Transmitter *ieee80211Transmitter = const_cast<Ieee80211Transmitter *>(check_and_cast<const Ieee80211Transmitter *>(transmitter));
     Ieee80211Receiver *ieee80211Receiver = const_cast<Ieee80211Receiver *>(check_and_cast<const Ieee80211Receiver *>(receiver));
-    ieee80211Transmitter->setChannel(channel);
-    ieee80211Receiver->setChannel(new Ieee80211Channel(channel->getBand(), channel->getChannelNumber()));
+    ieee80211Transmitter->setChannel(ownedChannel.release());
+    ieee80211Receiver->setChannel(receiverChannel.release());
     EV << "Changing radio channel to " << channel->getChannelNumber() << endl;
     abandonAttemptedReceptions();
-    Ieee80211RadioChannelChangedDetails details(channel->getBand());
+    Ieee80211RadioChannelChangedDetails details(channel->getBand(),
+            par("bondedChannel").boolValue() ? channel->getOperatingWidth() : Hz(0), channel->getSecondaryChannelOffset());
     emit(radioChannelChangedSignal, channel->getChannelNumber(), &details);
     emit(listeningChangedSignal, 0);
 }
@@ -147,6 +177,20 @@ void Ieee80211Radio::setChannel(const Ieee80211Channel *channel)
 void Ieee80211Radio::setChannelNumber(int newChannelNumber)
 {
     Ieee80211Transmitter *ieee80211Transmitter = const_cast<Ieee80211Transmitter *>(check_and_cast<const Ieee80211Transmitter *>(transmitter));
+    if (par("bondedChannel").boolValue()) {
+        const auto *current = ieee80211Transmitter->getChannel();
+        const auto *band = current ? current->getBand() : Ieee80211CompliantBands::getBand(par("bandName"));
+        int offset = 0;
+        if (par("channelWidth").stdstringValue() == "40MHz") {
+            offset = par("secondaryChannelOffset");
+            if (offset == 0)
+                offset = Ieee80211Channel::defaultHt40SecondaryChannelOffset(band, newChannelNumber);
+            if (!band->isHt40OperationSupported(newChannelNumber, offset))
+                offset = 0;
+        }
+        setChannel(new Ieee80211Channel(band, newChannelNumber, offset == 0 ? MHz(20) : MHz(40), offset));
+        return;
+    }
     Ieee80211Receiver *ieee80211Receiver = const_cast<Ieee80211Receiver *>(check_and_cast<const Ieee80211Receiver *>(receiver));
     ieee80211Transmitter->setChannelNumber(newChannelNumber);
     ieee80211Receiver->setChannelNumber(newChannelNumber);
@@ -195,7 +239,7 @@ void Ieee80211Radio::insertFcs(const Ptr<Ieee80211PhyHeader>& phyHeader) const
         header->setFcsMode(fcsMode);
         switch (fcsMode) {
             case FCS_COMPUTED:
-                header->setFcs(0); // TODO calculate FCS
+                header->setFcs(computeIeee80211DsssPlcpCrc(*header));
                 break;
             case FCS_DECLARED_CORRECT:
                 header->setFcs(0xC00D);
@@ -238,7 +282,7 @@ bool Ieee80211Radio::verifyFcs(const Ptr<const Ieee80211PhyHeader>& phyHeader) c
     else if (auto header = dynamicPtrCast<const Ieee80211DsssPhyHeader>(phyHeader)) {
         switch (header->getFcsMode()) {
             case FCS_COMPUTED:
-                return true; // TODO calculate and check FCS
+                return header->getFcs() == computeIeee80211DsssPlcpCrc(*header);
             case FCS_DECLARED_CORRECT:
                 return true;
             case FCS_DECLARED_INCORRECT:
@@ -268,10 +312,20 @@ void Ieee80211Radio::encapsulate(Packet *packet) const
             staticPtrCast<Ieee80211PhyHeader>(makeShared<Ieee80211ErpOfdmPhyHeader>()) : mode->getHeaderMode()->createHeader();
     phyHeader->setChunkLength(b(mode->getHeaderMode()->getLength()));
     phyHeader->setLengthField(B(packet->getDataLength()));
-    if (auto ofdmHeader = dynamicPtrCast<Ieee80211OfdmPhyHeader>(phyHeader)) {
+    if (auto dsssHeader = dynamicPtrCast<Ieee80211DsssPhyHeader>(phyHeader)) {
+        auto signal = static_cast<uint8_t>(mode->getDataMode()->getNetBitrate().get() / 100000);
+        dsssHeader->setSignal(signal);
+        dsssHeader->setService(computeIeee80211DsssLengthExtension(signal, phyHeader->getLengthField().get<B>()));
+    }
+    else if (auto ofdmHeader = dynamicPtrCast<Ieee80211OfdmPhyHeader>(phyHeader)) {
         auto ofdmMode = check_and_cast<const Ieee80211OfdmMode *>(mode);
         ofdmHeader->setRate(ofdmMode->getSignalMode()->getRate());
         ofdmHeader->setParity(computeIeee80211OfdmSignalParity(ofdmHeader->getRate(), false, ofdmHeader->getLengthField().get<B>()));
+    }
+    else if (auto htHeader = dynamicPtrCast<Ieee80211HtPhyHeader>(phyHeader)) {
+        htHeader->setMcs(mode->getHtMcsIndex());
+        htHeader->setFortyMhz(mode->getDataMode()->getBandwidth() == MHz(40));
+        htHeader->setShortGuardInterval(mode->isHtShortGuardInterval());
     }
     insertFcs(phyHeader);
     packet->insertAtFront(phyHeader);

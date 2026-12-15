@@ -1,9 +1,16 @@
 %description:
-Check Basic agreement cleanup through AP and STA management after a real association. AP reassociation uses identical capability and rate fields. Deletion callbacks require removal of both roles before the first callback. Another peer remains unchanged. Rate callbacks require coherent committed state. The fixture supplies Block Ack agreements and controlled management completion.
+Check agreement cleanup through AP and STA management after a real association.
+The fixture supplies Basic agreements for the legacy QoS BSS and Compressed
+agreements for the HT BSS, with controlled management completion.
+AP reassociation uses identical capability and rate fields. Deletion callbacks
+require removal of both roles before the first callback and preserve the other peer.
+Rate callbacks require coherent committed state.
+
+Compare fragment delivery across a same-AP reassociation with delivery of the same fragments in an uninterrupted association.
 
 The handler's waiting phase records a completed eligible DATA transmission until another DATA packet arrives. Reassociation removes this phase. A lone DATA packet in the new association must not cause ADDBA.
 
-%extraargs: -r 0..15
+%extraargs: -r 0..17
 
 %file: AssociationReset.cc
 // Author: Miguel González-López
@@ -32,14 +39,19 @@ class ResetOriginator : public OriginatorBlockAckAgreementHandler {
 };
 class ResetRecipient : public RecipientBlockAckAgreementHandler {
   public:
-    void accept(MacAddress peer) {
+    void accept(MacAddress peer, BlockAckVariant variant) {
         auto agreement = new RecipientBlockAckAgreement(peer, 5, SequenceNumberCyclic(100), 64, SIMTIME_ZERO);
+        agreement->setVariant(variant);
         agreement->addbaResposneSent();
         agreement->calculateExpirationTime();
         blockAckAgreements[{peer, 5}] = agreement;
     }
 };
 class AssociationResetHcf : public Hcf {
+    bool originatorDeleted = false;
+    bool recipientDeleted = false;
+    bool hasUnrelatedFixture = false;
+    SequenceNumberCyclic otherOriginatorStart;
   public:
     MacAddress selected;
     const MacAddress other = MacAddress("02:00:00:00:00:09");
@@ -51,9 +63,10 @@ class AssociationResetHcf : public Hcf {
     int addbaRequests = 0;
     int dataAttempts = 0;
     int dataCompletions = 0;
-    void prepare(MacAddress peer) {
+    void prepare(MacAddress peer, bool seedUnrelated) {
         Enter_Method("prepare");
         selected = peer;
+        hasUnrelatedFixture = seedUnrelated;
         observeData = true;
         delete originatorBlockAckAgreementHandler;
         delete recipientBlockAckAgreementHandler;
@@ -61,11 +74,21 @@ class AssociationResetHcf : public Hcf {
         auto recipient = new ResetRecipient();
         originatorBlockAckAgreementHandler = originator;
         recipientBlockAckAgreementHandler = recipient;
+        auto variant = mib->isHtOperationSupported() ? BlockAckVariant::COMPRESSED : BlockAckVariant::BASIC;
+        if (hasUnrelatedFixture && variant == BlockAckVariant::COMPRESSED) {
+            auto associated = mib->findPeerHtState(selected);
+            ASSERT(associated && associated->valid);
+            mib->setPeerHtCapabilities(other, mib->localHtCapabilities, associated->negotiatedCapabilities.operation);
+        }
         for (auto address : {selected, other}) {
+            if (address == other && !hasUnrelatedFixture)
+                continue;
             originator->accept(address);
-            recipient->accept(address);
+            recipient->accept(address, variant);
             originator->beginSetupIntent(address, 6);
         }
+        if (hasUnrelatedFixture)
+            snapshotOtherOriginatorWindow();
         subscribe(blockAckAgreementDeletedSignal, this);
     }
     void receiveNormalAckFragment(int fragment, bool more) {
@@ -94,6 +117,25 @@ class AssociationResetHcf : public Hcf {
     bool hasNeither(MacAddress peer) const {
         return originatorBlockAckAgreementHandler->getAgreement(peer, 5) == nullptr &&
                 recipientBlockAckAgreementHandler->getAgreement(5, peer) == nullptr;
+    }
+    void snapshotOtherOriginatorWindow() {
+        auto agreement = originatorBlockAckAgreementHandler->getAgreement(other, 5);
+        ASSERT(agreement != nullptr);
+        otherOriginatorStart = agreement->getStartingSequenceNumber();
+    }
+    void checkOtherAgreements() const {
+        auto originator = originatorBlockAckAgreementHandler->getAgreement(other, 5);
+        auto recipient = recipientBlockAckAgreementHandler->getAgreement(5, other);
+        if (!hasUnrelatedFixture) {
+            ASSERT(originator == nullptr && recipient == nullptr);
+            return;
+        }
+        ASSERT(originator != nullptr && recipient != nullptr);
+        ASSERT(originator->getBufferSize() == 64 && recipient->getBufferSize() == 64);
+        ASSERT(originator->getStartingSequenceNumber() == otherOriginatorStart);
+        ASSERT(recipient->getStartingSequenceNumber() == SequenceNumberCyclic(100));
+        ASSERT(originator->getExpirationTime() == SIMTIME_MAX && recipient->getExpirationTime() == SIMTIME_MAX);
+        ASSERT(originator->getIsAddbaRequestSent() && originator->getIsAddbaResponseReceived());
     }
     bool waitsForSuccessor() const {
         const auto& procedures = originatorBlockAckAgreementHandler->getProcedures();
@@ -168,17 +210,24 @@ class AssociationResetHcf : public Hcf {
         }
         ASSERT(payload != nullptr);
         ASSERT(hasNeither(selected));
-        ASSERT(hasBoth(other));
+        checkOtherAgreements();
         for (const auto& item : originatorBlockAckAgreementHandler->getProcedures())
             ASSERT(item.first.first != selected);
-        if (checkOtherProcedure)
-            ASSERT(originatorBlockAckAgreementHandler->getProcedures().count({other, 6}) == 1);
+        if (hasUnrelatedFixture && checkOtherProcedure) {
+            const auto& procedure = originatorBlockAckAgreementHandler->getProcedures().at({other, 6});
+            ASSERT(procedure.state == IOriginatorBlockAckAgreementHandler::ProcedureState::SETUP_INTENT);
+            ASSERT(!procedure.requestAttempted && procedure.responseDeadline == SIMTIME_MAX);
+        }
         if (auto originator = dynamic_cast<OriginatorBlockAckAgreement *>(payload)) {
+            ASSERT(!originatorDeleted);
+            originatorDeleted = true;
             ASSERT(originator->getReceiverAddr() == selected);
             ASSERT(originator->getTid() == 5);
             ASSERT(originator->getBufferSize() == 64);
         }
         else {
+            ASSERT(!recipientDeleted);
+            recipientDeleted = true;
             auto recipient = check_and_cast<RecipientBlockAckAgreement *>(payload);
             ASSERT(recipient->getBlockAckRecord()->getOriginatorAddress() == selected);
             ASSERT(recipient->getBlockAckRecord()->getTid() == 5);
@@ -289,6 +338,8 @@ class AssociationResetTest : public cSimpleModule, public cListener {
     void receiveSignal(cComponent *, simsignal_t, bool, cObject *) override {
         const auto *rates = observed->findPeerRateSet(observedPeer);
         const auto *ht = observed->findPeerHtState(observedPeer);
+        if (!expectPresent)
+            ASSERT(rates == nullptr && ht == nullptr);
         if (rates != nullptr) {
             ASSERT(rates != nullptr && rates->operational.known);
             ASSERT((ht != nullptr) == observed->isHtOperationSupported());
@@ -309,6 +360,8 @@ class AssociationResetTest : public cSimpleModule, public cListener {
             ASSERT(hcf->dataCompletions == 1);
             ASSERT(hcf->addbaRequests == 0);
             ASSERT(hcf->waitsForSuccessor());
+            // Real DATA completion can advance originator windows before reassociation.
+            hcf->snapshotOtherOriginatorWindow();
             ap->reassociate(observedPeer, sta->request);
             ASSERT(!hcf->hasSuccessorProcedure());
             ASSERT(hcf->deletions == 2);
@@ -324,7 +377,7 @@ class AssociationResetTest : public cSimpleModule, public cListener {
             ASSERT(hcf->addbaRequests == 0);
             ASSERT(hcf->waitsForSuccessor());
             ASSERT(hcf->hasNeither(observedPeer));
-            ASSERT(hcf->hasBoth(hcf->other));
+            hcf->checkOtherAgreements();
             std::cout << "Block Ack association-reset assertions passed.\n";
             endSimulation();
         }
@@ -336,12 +389,14 @@ class AssociationResetTest : public cSimpleModule, public cListener {
         ASSERT(staMib->bssStationData.isAssociated);
         ASSERT(ap->response != nullptr && sta->request != nullptr);
         int scenario = par("scenario");
-        bool useAp = scenario < 2 || scenario == 4 || scenario == 6 || scenario == 7;
+        bool useAp = scenario < 2 || scenario == 4 || scenario >= 6;
         auto hcf = check_and_cast<AssociationResetHcf *>(getModuleByPath(useAp ? "^.ap.wlan[0].mac.hcf" : "^.sta.wlan[0].mac.hcf"));
         observed = useAp ? apMib : staMib;
         observedPeer = useAp ? staMib->address : apMib->address;
+        // A non-AP STA completing reassociation has only its infrastructure peer
+        // in this fixture. Synthetic unrelated agreements exercise AP isolation.
+        hcf->prepare(observedPeer, scenario != 2);
         observed->subscribe(Ieee80211Mib::rateStateChangedSignal, this);
-        hcf->prepare(observedPeer);
         if (scenario == 7) {
             auto peerHcf = check_and_cast<AssociationResetHcf *>(getModuleByPath("^.sta.wlan[0].mac.hcf"));
             peerHcf->observeData = true;
@@ -353,14 +408,15 @@ class AssociationResetTest : public cSimpleModule, public cListener {
             scheduleAfter(SimTime(2, SIMTIME_MS), new cMessage("checkWaitingPhase"));
             return;
         }
-        expectPresent = scenario == 0 || scenario == 2 || scenario == 4 || scenario == 6;
-        if (scenario == 6) {
+        expectPresent = scenario == 0 || scenario == 2 || scenario == 4 || scenario == 6 || scenario == 8;
+        if (scenario == 6 || scenario == 8) {
             ASSERT(observed->findPeerHtState(observedPeer) != nullptr || !observed->isHtOperationSupported());
             hcf->receiveNormalAckFragment(0, true);
             ASSERT(hcf->deliveries == 0);
-            ap->reassociate(staMib->address, sta->request);
+            if (scenario == 6)
+                ap->reassociate(staMib->address, sta->request);
             hcf->receiveNormalAckFragment(1, false);
-            ASSERT(hcf->deliveries == 0);
+            ASSERT(hcf->deliveries == (scenario == 6 ? 0 : 1));
         }
         else if (scenario == 0)
             ap->reassociate(staMib->address, sta->request);
@@ -374,17 +430,20 @@ class AssociationResetTest : public cSimpleModule, public cListener {
             ap->reassociate(staMib->address, sta->request, false);
         else
             sta->reassociate(ap->response, false);
-        ASSERT(hcf->deletions == (scenario == 4 ? 0 : 2));
-        if (scenario == 4)
+        bool preserved = scenario == 8;
+        ASSERT(hcf->deletions == (preserved ? 0 : 2));
+        if (preserved)
             ASSERT(hcf->hasBoth(observedPeer));
         else
             ASSERT(hcf->hasNeither(observedPeer));
-        ASSERT(hcf->hasBoth(hcf->other));
+        hcf->checkOtherAgreements();
         ASSERT((observed->findPeerRateSet(observedPeer) != nullptr) == expectPresent);
         ASSERT((observed->findPeerHtState(observedPeer) != nullptr) ==
                 (expectPresent && observed->isHtOperationSupported()));
-        if (scenario == 0 || scenario == 4 || scenario == 6)
+        if (scenario == 0 || scenario == 4 || scenario == 6 || scenario == 8)
             ASSERT(notifications == 0);
+        if (!expectPresent)
+            ASSERT(notifications > 0);
         std::cout << "Block Ack association-reset assertions passed.\n";
         endSimulation();
     }
@@ -417,7 +476,7 @@ network = AssociationResetNetwork
 ned-path = .;../../../../src
 sim-time-limit = 505ms
 seed-set = 0
-*.test.scenario = ${0..7}
+*.test.scenario = ${0..8}
 cmdenv-express-mode = true
 record-vector-results = false
 record-scalar-results = false
@@ -430,11 +489,11 @@ record-scalar-results = false
 *.sta.wlan[0].agent.maxChannelTime = 20ms
 *.ap.wlan[0].address = "02:00:00:00:00:01"
 *.sta.wlan[0].address = "02:00:00:00:00:02"
-**.wlan[0].opMode = ${"g(mixed)","n(mixed-2.4Ghz)"}
+**.wlan[0].opMode = ${mode="g(mixed)","n(mixed-2.4Ghz)"}
 **.wlan[0].mac.qosStation = true
 **.wlan[0].mac.hcf.typename = "AssociationResetHcf"
 **.wlan[0].mac.hcf.isBlockAckSupported = true
-**.wlan[0].mac.hcf.blockAckVariant = "basic"
+**.wlan[0].mac.hcf.blockAckVariant = ${mode} == "g(mixed)" ? "basic" : "compressed"
 **.wlan[0].radio.bandName = "2.4 GHz"
 **.wlan[0].radio.channelNumber = 0
 **.wlan[0].radio.transmitter.power = 100mW

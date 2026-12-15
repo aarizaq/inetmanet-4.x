@@ -1,44 +1,121 @@
 %description:
-The radio medium drops the first DATA frame of sta1 for the AP, and corrupts the next one for the AP. A dropped frame does not exist for the AP: its radio does not start a reception, and its MAC gets nothing. A corrupted frame exists: the radio of the AP receives it, and the MAC discards it. The third attempt reaches the AP, and sta2 gets the datagram one time. The two rules count separately: the first rule takes the first frame, so the first frame that the second rule counts is the retransmission.
+The radio medium drops sta1's first DATA attempt for the AP. Check that the AP radio starts
+no reception for that attempt and the AP MAC sees no matching frame. The medium corrupts the
+first retry, which the AP radio receives with a bit error and the MAC discards. Check that
+sta2 receives the datagram once. WifiDropRemovesEnergy separately checks the interference
+effect of a drop with an overlapping transmission.
 
 %file: WifiDropFrame.cc
-#include "WifiTestSupport.h"
-#include "inet/physicallayer/wireless/common/contract/packetlevel/IRadio.h"
+#include <map>
+
+#include "ProtocolTest.h"
+#include "inet/applications/base/ApplicationPacket_m.h"
+#include "inet/common/Simsignals.h"
+#include "inet/physicallayer/wireless/common/contract/packetlevel/IReception.h"
+#include "inet/physicallayer/wireless/common/contract/packetlevel/ITransmission.h"
+#include "inet/transportlayer/udp/UdpHeader_m.h"
 
 namespace inet {
 namespace protocoltest {
-using namespace ieee80211;
+
+class DropFrameReceptionProbe : public cListener
+{
+  public:
+    std::map<intval_t, int> attemptedPackets;
+    intval_t droppedPacket = -1;
+    intval_t corruptedPacket = -1;
+
+    void receiveSignal(cComponent *, simsignal_t signal, cObject *object, cObject *details) override
+    {
+        if (signal == receptionStartedSignal) {
+            auto reception = check_and_cast<const physicallayer::IReception *>(object);
+            auto packetId = reception->getTransmission()->getPacket()->getId();
+            if (packetId == droppedPacket)
+                throw cRuntimeError("The AP radio started reception for the dropped DATA attempt");
+            attemptedPackets[packetId]++;
+        }
+        else {
+            auto packet = check_and_cast<const Packet *>(object);
+            if (packet->getId() == corruptedPacket &&
+                    check_and_cast<const PacketDropDetails *>(details)->getReason() != INCORRECTLY_RECEIVED)
+                throw cRuntimeError("The AP discarded the corrupted retry for an unexpected reason");
+        }
+    }
+};
 
 Define_ProtocolTest(wifi_drop_frame)
 {
+    auto receptionProbe = std::make_shared<DropFrameReceptionProbe>();
+    auto data = on("sta1.wlan[0].mac").signal("packetSentToLower").filterPacket("ieee80211mac.type == 32");
+    auto sameData = [](const MatchContext& c) {
+        return c.event.treeId == c.get("dataTree").intValue();
+    };
     return ProtocolTest("wifi_drop_frame")
-        .intercept(tap("radioMedium").to("ap").filterPacket("ieee80211mac.type == 32").nth(1).drop()
+        .intercept(tap("radioMedium").from("sta1").to("ap").filterPacket("ieee80211mac.type == 32").nth(1).drop()
                      .describe("the first DATA frame of sta1, for the AP"))
-        .intercept(tap("radioMedium").to("ap").filterPacket("ieee80211mac.type == 32").nth(1).corrupt()
-                     .describe("the next DATA frame of sta1, for the AP"))
+        .intercept(tap("radioMedium").from("sta1").to("ap").filterPacket("ieee80211mac.type == 32 && ieee80211mac.retry == true")
+                     .nth(1).corrupt().describe("sta1's first DATA retry, for the AP"))
+        .act(action().run("ap.wlan[0].radio", [receptionProbe](cModule *radio) {
+            radio->subscribe(receptionStartedSignal, receptionProbe.get());
+        }).run("ap.wlan[0].mac.rx", [receptionProbe](cModule *rx) {
+            rx->subscribe(packetDroppedSignal, receptionProbe.get());
+        }))
+        .once(on("sta1.udp").signal("packetSentToLower").capture("payloadId", [](const PacketEvent& e) {
+            auto headerLength = e.packet->peekAtFront<UdpHeader>()->getChunkLength();
+            return cValue(e.packet->peekDataAt<ApplicationPacket>(headerLength)->getChunkId());
+        }).describe("sta1 offers the test UDP datagram").within(2))
         .meanwhile(exactlyTimes(1, on("sta2.udp").signal("packetSentToUpper")
-                                    .describe("one delivery from UDP of sta2 to the application").within(2.5)))
+                                    .filterEvent([](const MatchContext& c) {
+                                        return c.event.packet->peekData<ApplicationPacket>()->getChunkId() == c.get("payloadId").intValue();
+                                    })
+                                    .describe("one delivery of the test datagram").within(0.05)))
+        .once(data.assertPacket("ieee80211mac.retry == false")
+                  .capture("dataTree", [](const PacketEvent& e) { return cValue(static_cast<intval_t>(e.treeId)); })
+                  .capture("firstAttempt", [receptionProbe](const PacketEvent& e) {
+                      receptionProbe->droppedPacket = e.packet->getId();
+                      return cValue(receptionProbe->droppedPacket);
+                  })
+                  .describe("sta1 sends the original DATA frame").within(2))
+        .meanwhile(never(on("ap.wlan[0].mac").signal("packetReceivedFromLower")
+                            .filterPacket("ieee80211mac.type == 32 && ieee80211mac.retry == false")
+                            .filterEvent(sameData).describe("the AP MAC receives the original DATA frame").within(0.01)))
         .once(on("sta1.wlan[0].mac").signal("packetSentToLower").filterPacket("ieee80211mac.type == 32")
-                  .describe("sta1 sends the DATA frame").within(2))
-        // The dropped frame: the radio of the AP does not start a reception while it is on the air.
-        .meanwhile(never(on("ap.wlan[0].radio").signal("receptionStateChanged").filterValue(IRadio::RECEPTION_STATE_RECEIVING)
-                             .describe("the radio of the AP starts a reception").within(0.0002)))
-        .meanwhile(never(on("ap.wlan[0].mac").signal("packetReceivedFromLower").filterPacket("ieee80211mac.type == 32")
-                             .describe("the MAC of the AP gets the frame").within(0.0002)))
-        // The corrupted retransmission: the radio of the AP receives it, and the MAC discards it.
-        .once(on("ap.wlan[0].radio").signal("receptionStateChanged").filterValue(IRadio::RECEPTION_STATE_RECEIVING)
-                  .notBefore(0.0002)
-                  .describe("the radio of the AP receives the retransmission").within(0.01))
-        .once(on("ap.wlan[0].mac").signal("packetDropped").filterPacket("ieee80211mac.type == 32")
-                  .describe("the MAC of the AP discards the corrupted retransmission").within(0.001));
+                  .assertPacket("ieee80211mac.retry == true").assertEvent(sameData)
+                  .capture("retryAttempt", [](const PacketEvent& e) { return cValue(e.packet->getId()); })
+                  .describe("sta1 retransmits the same DATA frame").within(0.01))
+        .once(on("ap.wlan[0].radio").signal("packetSentToUpper").filterPacket("ieee80211mac.type == 32")
+                  .filterEvent(sameData)
+                  .assertPacket("ieee80211mac.retry == true")
+                  .assertEvent([receptionProbe](const MatchContext& c) {
+                      receptionProbe->corruptedPacket = c.event.packet->getId();
+                      return c.event.packet->hasBitError() &&
+                             receptionProbe->attemptedPackets.count(c.get("firstAttempt").intValue()) == 0 &&
+                             receptionProbe->attemptedPackets[c.get("retryAttempt").intValue()] == 1;
+                  })
+                  .describe("the AP radio attempts only the retry and sends it up with a bit error").within(0.001))
+        .once(on("ap.wlan[0].mac.rx").signal("packetDropped").filterPacket("ieee80211mac.type == 32")
+                  .assertEvent(sameData).assertPacket("ieee80211mac.retry == true")
+                  .assertEvent([](const MatchContext& c) { return c.event.packet->hasBitError(); })
+                  .describe("the AP receive path discards the same corrupted DATA retry").within(0.001))
+        .once(on("sta1.wlan[0].mac").signal("packetSentToLower").filterPacket("ieee80211mac.type == 32")
+                  .assertEvent(sameData).assertPacket("ieee80211mac.retry == true")
+                  .capture("cleanRetryAttempt", [](const PacketEvent& e) { return cValue(e.packet->getId()); })
+                  .describe("sta1 transmits a third attempt for the same DATA").within(0.01))
+        .once(on("ap.wlan[0].mac").signal("packetReceivedFromLower").filterPacket("ieee80211mac.type == 32")
+                  .assertEvent(sameData).assertPacket("ieee80211mac.retry == true")
+                  .assertEvent([receptionProbe](const MatchContext& c) {
+                      return !c.event.packet->hasBitError() &&
+                          receptionProbe->attemptedPackets[c.get("cleanRetryAttempt").intValue()] == 1;
+                  }).describe("the AP receives that third attempt intact").within(0.001));
 }
 } // namespace protocoltest
 } // namespace inet
 
 %inifile: test.ini
 [General]
-# the log, for the line of the receiver that the test compares
+# Enable the tap's finish counters and the application delivery count.
 cmdenv-express-mode = false
+*.radioMedium.cmdenv-log-level = info
 *.sta2.app[0].cmdenv-log-level = info
 *.tester.testName = "wifi_drop_frame"
 *.radioMedium.typename = "Ieee80211ScalarTapRadioMedium"
@@ -51,3 +128,6 @@ PROTOCOLTEST wifi_drop_frame: PASS
 
 %contains: stdout
 WifiInfraNetwork.sta2.app[0]: received 1 packets
+
+%contains: stdout
+TapRadioMedium: dropped 1, corrupted 1, mutated 0, copied 0

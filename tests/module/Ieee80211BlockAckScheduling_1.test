@@ -5,17 +5,22 @@ Compressed cases supply peer HT capabilities; the fixture does not test capabili
 Response events include SIFS and the selected response airtime.
 Cases cover short bursts, windows smaller than the threshold, two peers, BAR timeout,
 negative bitmap bits, Normal Ack window progress, and late BAR admission.
+The grant-placement and Normal Ack fallback checks below describe INET's
+scheduling policy. Other scheduling choices are allowed by IEEE 802.11.
 The four-frame compressed burst checks that its due BAR stays in the same
 positive-limit multiple-protection TXOP.
 The zero-limit Basic cases check the reservation for same-grant feedback under
 both protection mechanisms. Zero-limit buffer pressure is also checked with
 Compressed Block Ack.
+At a 50 us limit, Basic DATA uses Normal Ack when the protected opening cannot
+fit, under either protection mechanism.
 
 %extraargs: -r 0..79
 
 %file: Scheduling.cc
 // Author: Miguel González-López
 #include <iostream>
+#include <set>
 #include "inet/common/Simsignals.h"
 #include "inet/common/packet/chunk/ByteCountChunk.h"
 #include "inet/linklayer/ieee80211/mac/Ieee80211Mac.h"
@@ -42,6 +47,7 @@ class SchedulingRecipientAgreements : public RecipientBlockAckAgreementHandler {
 class SchedulingRecipient : public Hcf {
   public:
     std::vector<int> delivered;
+    int agreementDeletions = 0;
     bool checkedBitmap = false;
     bool orderedReceipt = false;
     void publishPrimaryChannel() {
@@ -117,8 +123,10 @@ class SchedulingRecipient : public Hcf {
     bool retired() const { return recipientBlockAckAgreementHandler->getAgreements().empty(); }
   protected:
     void receiveSignal(cComponent *source, simsignal_t signal, cObject *value, cObject *details) override {
-        if (signal == blockAckAgreementDeletedSignal)
+        if (signal == blockAckAgreementDeletedSignal) {
             ASSERT((delivered == std::vector<int>{1, 2}));
+            agreementDeletions++;
+        }
         else
             Hcf::receiveSignal(source, signal, value, details);
     }
@@ -183,7 +191,8 @@ class SchedulingHcf : public Hcf {
     const MacAddress other{"02:00:00:00:00:03"};
     int dataCount = 0;
     int bars = 0;
-    int delbas = 0;
+    std::set<std::pair<MacAddress, Tid>> scheduledTeardowns;
+    std::set<std::pair<MacAddress, Tid>> answeredBars;
     int refusedBars = 0;
     int retries = 0;
     int dataInTxop = 0;
@@ -194,6 +203,13 @@ class SchedulingHcf : public Hcf {
     bool firstBarWasStandalone = false;
     int expired = 0;
     bool expiredDuringExchange = false;
+    int64_t selectedDataTree = -1;
+    int selectedSequence = -1;
+    int selectedFragment = -1;
+    int selectedExpired = 0;
+    bool firstResponseMissingSelected = false;
+    bool finalResponseAcknowledgedSelected = false;
+    std::vector<int> compressedBarStarts;
     int collisions = 0;
     int unansweredBars = 0;
     SchedulingRecipient *recipient = nullptr;
@@ -260,8 +276,21 @@ class SchedulingHcf : public Hcf {
         if (scenario() == 18)
             agreements->accept(peer, 64, 4);
         rx->setContentionBlocked(true);
-        for (int i = 0; i < burst(); i++)
-            queueData(peer, scenario() == 9 ? (i == 0 ? 200 : 10) : scenario() == 7 && i == 0 ? 1100 : 100);
+        for (int i = 0; i < burst(); i++) {
+            auto tree = queueData(peer, scenario() == 9 ? (i == 0 ? 200 : 10) : scenario() == 7 && i == 0 ? 1100 : 100);
+            if (i == 0)
+                selectedDataTree = tree;
+        }
+        if (scenario() == 0) {
+            auto frames = edca->getEdcaf(AC_VI)->getInProgressFrames();
+            auto queue = edca->getEdcaf(AC_VI)->getPendingQueue();
+            ASSERT(queue->getNumPackets() == 1 && frames->getLength() == 0);
+            auto candidate = queue->getPacket(0);
+            auto sequence = candidate->peekAtFront<Ieee80211DataOrMgmtHeader>()->getSequenceNumber();
+            ASSERT(frames->peekFrameToTransmit() == candidate && frames->peekFrameToTransmit() == candidate);
+            ASSERT(queue->getNumPackets() == 1 && queue->getPacket(0) == candidate && frames->getLength() == 0);
+            ASSERT(candidate->peekAtFront<Ieee80211DataOrMgmtHeader>()->getSequenceNumber() == sequence);
+        }
         if (scenario() == 12 || scenario() == 14) {
             auto frames = edca->getEdcaf(AC_VI)->getInProgressFrames();
             auto frame = frames->getFrameToTransmit();
@@ -291,6 +320,12 @@ class SchedulingHcf : public Hcf {
             auto drop = dynamic_cast<PacketDropDetails *>(details);
             if (drop && drop->getReason() == LIFETIME_EXPIRED) {
                 expired++;
+                auto packet = check_and_cast<Packet *>(value);
+                auto data = dynamicPtrCast<const Ieee80211DataHeader>(packet->peekAtFront<Ieee80211MacHeader>());
+                if (data && data->getReceiverAddress() == peer && data->getTid() == 5 &&
+                        data->getSequenceNumber().get() == selectedSequence &&
+                        data->getFragmentNumber() == (compressed() ? 0 : 1))
+                    selectedExpired++;
                 expiredDuringExchange |= frameSequenceHandler->isSequenceRunning() &&
                     originatorBlockAckAgreementHandler->getAgreement(peer, 5) != nullptr;
             }
@@ -299,7 +334,7 @@ class SchedulingHcf : public Hcf {
         }
         Hcf::receiveSignal(source, signal, value, details);
     }
-    void queueData(MacAddress receiver, int length, Tid tid = 5) {
+    int64_t queueData(MacAddress receiver, int length, Tid tid = 5) {
         auto header = makeShared<Ieee80211DataHeader>();
         header->setType(ST_DATA_WITH_QOS);
         header->addChunkLength(QOSCONTROL_PART_LENGTH);
@@ -309,9 +344,11 @@ class SchedulingHcf : public Hcf {
         header->setTransmitterAddress(mac->getAddress());
         header->setAddress3(receiver);
         auto packet = new Packet("data", header);
+        auto tree = packet->getTreeId();
         packet->insertAtBack(makeShared<ByteCountChunk>(B(length)));
         packet->insertAtBack(makeShared<Ieee80211MacTrailer>());
         processUpperFrame(packet, header);
+        return tree;
     }
     void frameSequenceStarted() override {
         dataInTxop = 0;
@@ -327,14 +364,7 @@ class SchedulingHcf : public Hcf {
             ASSERT(edcaf->getEdcaRetryCount() == 1);
             ASSERT(edcaf->getCw() == 1);
             auto frame = edcaf->getInProgressFrames()->getFrames(0);
-            bool absent = false;
-            try {
-                edcaf->getRecoveryProcedure()->getRetryCount(frame, frame->peekAtFront<Ieee80211DataHeader>());
-            }
-            catch (const cRuntimeError& error) {
-                absent = std::string(error.what()).find("retry counter entry doesn't exist") != std::string::npos;
-            }
-            ASSERT(absent);
+            ASSERT(edcaf->getRecoveryProcedure()->getRetryCountOrZero(frame, frame->peekAtFront<Ieee80211DataHeader>()) == 0);
         }
     }
     bool transmitFrame(Packet *packet, simtime_t ifs) override {
@@ -372,18 +402,31 @@ class SchedulingHcf : public Hcf {
                 ASSERT(data->getDurationField() == SIMTIME_ZERO);
             }
             if (scenario() == 4 && data->getReceiverAddress() == other)
-                ASSERT(bars >= 1);
+                ASSERT(answeredBars.count({peer, 5}) > 0);
             if (scenario() == 18 && data->getTid() == 4)
-                ASSERT(bars >= 1);
+                ASSERT(answeredBars.count({peer, 5}) > 0);
             auto agreement = originatorBlockAckAgreementHandler->getAgreement(data->getReceiverAddress(), data->getTid());
             if ((scenario() == 12 || scenario() == 14) && data->getTid() == 6)
                 ASSERT(!data->getRetry());
             else
                 ASSERT(agreement != nullptr && agreement->containsSequence(data->getSequenceNumber()));
             if (scenario() != 7 && data->getSequenceNumber().get() >= window() && data->getReceiverAddress() == peer)
-                ASSERT(bars >= 1);
-            if (scenario() == 13 && !compressed() && !par("multiple").boolValue())
+                ASSERT(answeredBars.count({data->getReceiverAddress(), data->getTid()}) > 0);
+            if (scenario() == 13 && !compressed())
                 ASSERT(data->getAckPolicy() == NORMAL_ACK);
+            if (scenario() == 9 && selectedSequence < 0 && data->getReceiverAddress() == peer &&
+                    data->getTid() == 5 && data->getFragmentNumber() == 0 && !data->getRetry())
+                selectedSequence = data->getSequenceNumber().get();
+            if (scenario() == 5 || scenario() == 6) {
+                if (!data->getRetry() && packet->getTreeId() == selectedDataTree) {
+                    selectedSequence = data->getSequenceNumber().get();
+                    selectedFragment = data->getFragmentNumber();
+                }
+                if (data->getRetry() && (packet->getTreeId() != selectedDataTree || data->getReceiverAddress() != peer ||
+                        data->getTid() != 5 || data->getSequenceNumber().get() != selectedSequence ||
+                        data->getFragmentNumber() != selectedFragment || (scenario() == 6 && !firstResponseMissingSelected)))
+                    throw cRuntimeError("A different DATA frame was retried after missing Block Ack feedback");
+            }
             if (data->getRetry())
                 retries++;
             dataCount++;
@@ -391,6 +434,8 @@ class SchedulingHcf : public Hcf {
         }
         if (bar) {
             bars++;
+            if (compressed() && scenario() >= 15 && scenario() <= 17)
+                compressedBarStarts.push_back(barStart(bar).get());
             if (bars == 1) {
                 firstBarWasStandalone = dataInTxop == 0;
                 if (scenario() == 1 && compressed() && par("multiple").boolValue() &&
@@ -428,9 +473,31 @@ class SchedulingHcf : public Hcf {
             ASSERT(delba->getInitiator());
             ASSERT(!hasQueuedData(delba->getReceiverAddress(), delba->getTid()));
             ASSERT(!hasNumberedData(delba->getReceiverAddress(), delba->getTid()));
-            delbas++;
+            ASSERT(scheduledTeardowns.emplace(delba->getReceiverAddress(), delba->getTid()).second);
         }
         return true;
+    }
+    void originatorProcessReceivedFrame(Packet *response, Packet *transmitted) override {
+        auto bar = dynamicPtrCast<const Ieee80211BlockAckReq>(transmitted->peekAtFront<Ieee80211MacHeader>());
+        if (bar) {
+            auto feedback = response->peekAtFront<Ieee80211BlockAck>();
+            ASSERT(feedback->getTransmitterAddress() == bar->getReceiverAddress());
+            if (scenario() == 5 || scenario() == 6) {
+                auto index = (selectedSequence - barStart(bar).get() + 4096) % 4096;
+                if (selectedSequence < 0 || index >= 64 || bar->getReceiverAddress() != peer || barTid(bar) != 5 ||
+                        feedback->getTransmitterAddress() != peer || feedback->getReceiverAddress() != mac->getAddress())
+                    throw cRuntimeError("Block Ack feedback does not refer to the selected DATA transmission");
+                bool received = compressed() ?
+                    response->peekAtFront<Ieee80211CompressedBlockAck>()->getBlockAckBitmap().getBit(index) :
+                    response->peekAtFront<Ieee80211BasicBlockAck>()->getBlockAckBitmap(index).getBit(selectedFragment);
+                if (scenario() == 6 && bars == 1)
+                    firstResponseMissingSelected = !received;
+                else if (bars == 2)
+                    finalResponseAcknowledgedSelected = received;
+            }
+            answeredBars.emplace(bar->getReceiverAddress(), barTid(bar));
+        }
+        Hcf::originatorProcessReceivedFrame(response, transmitted);
     }
     void transmissionComplete(Packet *packet, const Ptr<const Ieee80211MacHeader>& header) override {
         Enter_Method("transmissionComplete");
@@ -474,14 +541,7 @@ class SchedulingHcf : public Hcf {
             ASSERT(edcaf->getEdcaRetryCount() == before + 1);
             ASSERT(edcaf->getCw() > cw);
             auto data = edcaf->getInProgressFrames()->getFrames(0);
-            bool absent = false;
-            try {
-                edcaf->getRecoveryProcedure()->getRetryCount(data, data->peekAtFront<Ieee80211DataHeader>());
-            }
-            catch (const cRuntimeError& error) {
-                absent = std::string(error.what()).find("retry counter entry doesn't exist") != std::string::npos;
-            }
-            ASSERT(absent);
+            ASSERT(edcaf->getRecoveryProcedure()->getRetryCountOrZero(data, data->peekAtFront<Ieee80211DataHeader>()) == 0);
         }
     }
     bool isReceptionInProgress() override { return responsePending || Hcf::isReceptionInProgress(); }
@@ -537,17 +597,26 @@ class SchedulingHcf : public Hcf {
         }
         else if (message->isName("verify")) {
             delete message;
-            std::cout << "Scheduling totals: data=" << dataCount << " bars=" << bars << " delbas=" << delbas << " refused=" << refusedBars << "\n";
-            bool normalFallback = scenario() == 13 && !compressed() && !par("multiple").boolValue();
+            std::cout << "Scheduling totals: data=" << dataCount << " bars=" << bars << " delbas=" << scheduledTeardowns.size()
+                      << " refused=" << refusedBars << "\n";
+            bool normalFallback = scenario() == 13 && !compressed();
             ASSERT(normalFallback ? bars == 0 : bars > 0);
-            ASSERT(delbas == (scenario() == 4 || scenario() == 18 ? 2 : 1));
+            std::set<std::pair<MacAddress, Tid>> expectedTeardowns{{peer, 5}};
+            if (scenario() == 4)
+                expectedTeardowns.emplace(other, 5);
+            else if (scenario() == 18)
+                expectedTeardowns.emplace(peer, 4);
+            ASSERT(scheduledTeardowns == expectedTeardowns);
             if (scenario() != 9)
-                ASSERT(dataCount == burst() + (scenario() == 4 || scenario() == 18 ? 8 : scenario() == 5 || scenario() == 6 || scenario() == 12 || scenario() == 14 || (compressed() && scenario() == 16) ? 1 : compressed() && scenario() == 17 ? 4 : 0));
+                ASSERT(dataCount == burst() + (scenario() == 4 || scenario() == 18 ? 8 : scenario() == 5 || scenario() == 6 || scenario() == 12 || scenario() == 14 ? 1 : 0));
             else {
                 ASSERT(recipient->checkedBitmap && recipient->retired());
+                ASSERT(recipient->agreementDeletions == 1);
                 ASSERT((recipient->delivered == std::vector<int>{1, 2}));
                 ASSERT(dataCount > 3);
                 ASSERT(expired > 0);
+                if (selectedExpired != 1)
+                    throw cRuntimeError("The missing DATA or its missing fragment must expire exactly once");
                 if (compressed())
                     ASSERT(expiredDuringExchange);
             }
@@ -555,15 +624,18 @@ class SchedulingHcf : public Hcf {
             ASSERT(originatorBlockAckAgreementHandler->getProcedures().empty());
             ASSERT(edca->getLifetimeHandler()->getNumFrames() == 0);
             ASSERT(!frameSequenceHandler->isSequenceRunning());
-            if (scenario() == 5 || scenario() == 6)
-                ASSERT(retries == 1 && bars == 2);
+            if ((scenario() == 5 || scenario() == 6) && (retries != 1 || bars != 2 || !finalResponseAcknowledgedSelected))
+                throw cRuntimeError("The retry and final Block Ack must acknowledge the selected DATA exactly once");
             if (scenario() == 5) {
                 auto edcaf = edca->getEdcaf(AC_VI);
                 ASSERT(unansweredBars == 1);
                 ASSERT(edcaf->getEdcaRetryCount() == 0);
             }
-            if (compressed() && scenario() >= 15 && scenario() <= 17)
-                ASSERT(retries == (scenario() == 15 ? 0 : scenario() == 16 ? 1 : 4) && bars == (scenario() == 15 ? 1 : 2));
+            if (compressed() && scenario() >= 15 && scenario() <= 17) {
+                auto expectedStarts = scenario() == 15 ? std::vector<int>{0} : std::vector<int>{0, 0};
+                if (retries != 0 || compressedBarStarts != expectedStarts)
+                    throw cRuntimeError("Shifted Compressed Block Ack required a follow-up BAR at the outstanding sequence without a DATA retry");
+            }
             if ((scenario() == 8 && (!compressed() || par("multiple").boolValue())) || expectsZeroLimitBasicFeedback())
                 ASSERT(!firstBarWasStandalone);
             else if (scenario() == 8 || scenario() == 10 || scenario() == 19 || (scenario() == 13 && !normalFallback))
@@ -641,6 +713,7 @@ record-scalar-results = false
 **.wlan[*].mac.hcf.edca.edcaf[*].cwMax = ${scenario} == 12 || ${scenario} == 14 ? 0 : -1
 **.wlan[*].mac.hcf.edca.edcaf[*].txopProcedure.protectionMechanism = ${multiple} ? "multiple" : "single"
 **.wlan[*].mac.hcf.edca.edcaf[2].txopProcedure.txopLimit = ${scenario} == 8 ? 900us : (${scenario} == 10 || ${scenario} == 19) ? 0s : ${scenario} == 11 ? 1160us : ${scenario} == 13 ? 50us : 10ms
+**.wlan[*].mac.hcf.edca.edcaf[3].txopProcedure.txopLimit = ${scenario} == 12 || ${scenario} == 14 ? 10ms : -1s
 **.mobility.initFromDisplayString = false
 **.mobility.constraintAreaMinX = 0m
 **.mobility.constraintAreaMinY = 0m

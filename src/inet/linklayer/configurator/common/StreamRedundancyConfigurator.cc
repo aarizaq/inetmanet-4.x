@@ -37,6 +37,17 @@ void StreamRedundancyConfigurator::handleParameterChange(const char *name)
 
 void StreamRedundancyConfigurator::clearConfiguration()
 {
+    for (auto& [moduleId, name] : configuredParameters) {
+        auto module = getSimulation()->getModule(moduleId);
+        if (module != nullptr) {
+            auto& parameter = module->par(name.c_str());
+            if (dynamic_cast<cValueMap *>(parameter.objectValue()) != nullptr)
+                parameter = new cValueMap();
+            else
+                parameter = new cValueArray();
+        }
+    }
+    configuredParameters.clear();
     streams.clear();
     nextVlanIds.clear();
     assignedVlanIds.clear();
@@ -104,12 +115,20 @@ void StreamRedundancyConfigurator::computeStreamSendersAndReceivers(cValueMap *s
                             senderNetworkNodeNames.push_back(senderNetworkNodeName);
                         if (receiverName != nullptr && std::find(receiverNetworkNodeNames.begin(), receiverNetworkNodeNames.end(), receiverNetworkNodeName) == receiverNetworkNodeNames.end()) {
                             Interface *interface = nullptr;
-                            if (interfaceName.empty())
-                                interface = findLinkOut(node, receiverNetworkNodeName.c_str())->sourceInterface;
-                            else
-                                interface = *std::find_if(node->interfaces.begin(), node->interfaces.end(), [&] (auto interface) {
+                            if (interfaceName.empty()) {
+                                auto linkOut = findLinkOut(node, receiverNetworkNodeName.c_str());
+                                if (linkOut == nullptr)
+                                    throw cRuntimeError("Stream '%s': there is no link from network node '%s' to network node '%s'", streamName.c_str(), networkNodeName, receiverNetworkNodeName.c_str());
+                                interface = linkOut->sourceInterface;
+                            }
+                            else {
+                                auto it = std::find_if(node->interfaces.begin(), node->interfaces.end(), [&] (auto interface) {
                                     return interface->networkInterface->getInterfaceName() == interfaceName;
                                 });
+                                if (it == node->interfaces.end())
+                                    throw cRuntimeError("Stream '%s': network node '%s' has no network interface '%s'", streamName.c_str(), networkNodeName, interfaceName.c_str());
+                                interface = *it;
+                            }
                             receiverNetworkNodeNames.push_back(receiverNetworkNodeName);
                             interfaces.push_back(interface->networkInterface);
                         }
@@ -176,7 +195,7 @@ void StreamRedundancyConfigurator::computeStreamEncodings(cValueMap *streamConfi
                 });
                 if (it != node->streamEncodings.end())
                     continue;
-                auto jt = nextVlanIds.emplace(std::pair<std::string, std::string>{networkNodeName, destinationAddress}, 0);
+                auto jt = nextVlanIds.emplace(std::pair<std::string, std::string>{networkNodeName, destinationAddress}, minVlanId);
                 int vlanId = jt.first->second++;
                 if (vlanId > maxVlanId)
                     throw cRuntimeError("Cannot assign VLAN ID in the available range");
@@ -220,6 +239,8 @@ void StreamRedundancyConfigurator::computeStreamPolicyConfigurations(cValueMap *
         for (auto senderNetworkNodeName : streamNode.senders) {
             auto inputStreamName = streamNode.senders.size() == 1 ? streamName : streamName + "_" + senderNetworkNodeName;
             auto linkIn = findLinkIn(node, senderNetworkNodeName.c_str());
+            if (linkIn == nullptr)
+                throw cRuntimeError("Stream '%s': there is no link from network node '%s' to network node '%s'", streamName.c_str(), senderNetworkNodeName.c_str(), networkNodeName);
             auto vlanId = assignedVlanIds.at({senderNetworkNodeName, networkNodeName, destinationAddress, streamName});
             StreamDecoding streamDecoding;
             streamDecoding.name = inputStreamName;
@@ -265,6 +286,12 @@ void StreamRedundancyConfigurator::configureStreams()
     }
 }
 
+void StreamRedundancyConfigurator::configureParameter(cModule *module, const char *name, cValueContainer *value)
+{
+    module->par(name) = value;
+    configuredParameters.push_back({module->getId(), name});
+}
+
 void StreamRedundancyConfigurator::configureStreams(Node *node)
 {
     auto networkNode = node->module;
@@ -294,7 +321,7 @@ void StreamRedundancyConfigurator::configureStreams(Node *node)
             parameterValue->add(value);
         }
         EV_INFO << "Configuring stream merging" << EV_FIELD(networkNode) << EV_FIELD(streamIdentifier) << EV_FIELD(parameterValue) << EV_ENDL;
-        streamIdentifier->par("mapping") = parameterValue;
+        configureParameter(streamIdentifier, "mapping", parameterValue);
     }
     if (streamDecoder != nullptr && !node->streamDecodings.empty()) {
         cValueArray *parameterValue = new cValueArray();
@@ -307,7 +334,7 @@ void StreamRedundancyConfigurator::configureStreams(Node *node)
             parameterValue->add(value);
         }
         EV_INFO << "Configuring stream decoding" << EV_FIELD(networkNode) << EV_FIELD(streamDecoder) << EV_FIELD(parameterValue) << EV_ENDL;
-        streamDecoder->par("mapping") = parameterValue;
+        configureParameter(streamDecoder, "mapping", parameterValue);
     }
     if (streamMerger != nullptr && !node->streamMergings.empty()) {
         cValueMap *parameterValue = new cValueMap();
@@ -316,7 +343,7 @@ void StreamRedundancyConfigurator::configureStreams(Node *node)
                 parameterValue->set(inputStream.c_str(), streamMerging.outputStream.c_str());
         }
         EV_INFO << "Configuring stream merging" << EV_FIELD(networkNode) << EV_FIELD(streamMerger) << EV_FIELD(parameterValue) << EV_ENDL;
-        streamMerger->par("mapping") = parameterValue;
+        configureParameter(streamMerger, "mapping", parameterValue);
     }
     if (streamSplitter != nullptr && !node->streamSplittings.empty()) {
         cValueMap *parameterValue = new cValueMap();
@@ -327,7 +354,7 @@ void StreamRedundancyConfigurator::configureStreams(Node *node)
             parameterValue->set(streamSplitting.inputStream.c_str(), value);
         }
         EV_INFO << "Configuring stream splitting" << EV_FIELD(networkNode) << EV_FIELD(streamSplitter) << EV_FIELD(parameterValue) << EV_ENDL;
-        streamSplitter->par("mapping") = parameterValue;
+        configureParameter(streamSplitter, "mapping", parameterValue);
     }
     if (streamEncoder != nullptr && !node->streamEncodings.empty()) {
         cValueArray *parameterValue = new cValueArray();
@@ -349,7 +376,7 @@ void StreamRedundancyConfigurator::configureStreams(Node *node)
             parameterValue->add(value);
         }
         EV_INFO << "Configuring stream encoding" << EV_FIELD(networkNode) << EV_FIELD(streamEncoder) << EV_FIELD(parameterValue) << EV_ENDL;
-        streamEncoder->par("mapping") = parameterValue;
+        configureParameter(streamEncoder, "mapping", parameterValue);
     }
     if (macForwardingTable != nullptr && !node->streamEncodings.empty()) {
         cValueArray *parameterValue = new cValueArray();
@@ -361,7 +388,7 @@ void StreamRedundancyConfigurator::configureStreams(Node *node)
             parameterValue->add(value);
         }
         EV_INFO << "Configuring MAC address table" << EV_FIELD(networkNode) << EV_FIELD(macForwardingTable) << EV_FIELD(parameterValue) << EV_ENDL;
-        macForwardingTable->par("forwardingTable") = parameterValue;
+        configureParameter(macForwardingTable, "forwardingTable", parameterValue);
     }
     if (ieee8021qTagHeaderChecker != nullptr) {
         std::set<int> vlanIds;

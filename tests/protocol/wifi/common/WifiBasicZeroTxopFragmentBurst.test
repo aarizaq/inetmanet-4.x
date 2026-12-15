@@ -2,14 +2,17 @@
 A zero-limit grant sends Basic Block Ack DATA after RTS/CTS under either
 single or multiple protection
 and can close with a due Basic BAR. Check SIFS, the reservation, and the bitmap.
-Shorten the first CTS to exclude the BAR or all DATA. Also test a two-MPDU
+Shorten the first CTS to exclude the BAR under multiple protection or the first
+DATA under single protection; also test a zero-duration CTS and a two-MPDU
 agreement, an unfragmented MSDU and a lost Block Ack response.
 Check slower Basic Block Ack replies in the original grant and after shortened CTS.
+Basic Block Ack here is INET compatibility behavior for this HT fixture. The fresh-grant
+BAR retry assertion checks the model's selected schedule.
 
 %extraargs: -r 0..25
 
 %file: BasicZeroTxopFragmentBurst.cc
-#include "BlockAckLifecycleTestSupport.h"
+#include "WifiBasicOpeningTestSupport.h"
 #include "inet/physicallayer/wireless/ieee80211/mode/IIeee80211Mode.h"
 #include "inet/physicallayer/wireless/ieee80211/packetlevel/Ieee80211Tag_m.h"
 
@@ -33,7 +36,11 @@ struct BurstEvidence
     simtime_t dataReservationEnd;
     simtime_t feedbackGrant;
     simtime_t feedbackReservationEnd;
-    simtime_t nominalFeedbackReplyStart;
+    simtime_t feedbackReplyStart;
+    simtime_t barTransmissionEnd;
+    simtime_t barPropagation;
+    MacAddress originator;
+    MacAddress recipient;
     int sequence = -1;
 };
 
@@ -58,6 +65,13 @@ static ProtocolTest testBurst(const char *name, Reservation reservation)
         });
     };
     auto test = ProtocolTest(name);
+    if (reservation == Reservation::TWO_BUFFERS)
+        test.once(received().filterPacket("has(Ieee80211AddbaResponse)")
+            .assertEvent([](const MatchContext& c) {
+                auto response = c.event.packet->peekAtFront<Ieee80211AddbaResponse>();
+                return response->getStatusCode() == SC_SUCCESSFUL && response->getBufferSize() == 2 &&
+                       response->getTid() == 6;
+            }).describe("accept the two-MPDU buffer limit for voice").within(1.03));
     if (reservation == Reservation::LOST_BLOCK_ACK)
         test.intercept(tap("radioMedium").from("ap").to("sta1").filterPacket("has(Ieee80211BasicBlockAck)").nth(1)
             .drop().describe("lose the first Block Ack after the protected burst"));
@@ -94,10 +108,12 @@ static ProtocolTest testBurst(const char *name, Reservation reservation)
             lifecycleHcf(network(), "sta1")->hasOriginator(MacAddress("02:00:00:00:00:01"), 6);
     }).describe("open the grant with RTS after negotiating Basic Block Ack").within(1.03));
     test.once(cts().describe("receive the CTS that authorizes the first DATA").within(0.001));
-    if (reservation == Reservation::EMPTY) {
+    bool multipleProtection = std::string(procedure()->par("protectionMechanism").stringValue()) == "multiple";
+    bool retryOpening = reservation == Reservation::EMPTY || (shortenedCts && !multipleProtection);
+    if (retryOpening) {
         test.never(sent().filterPacket("has(Ieee80211DataHeader)").filterEvent([evidence](const MatchContext&) {
             return procedure()->getStart() == evidence->grant;
-        }).describe("send no DATA in the grant whose CTS reserves zero airtime").within(0.00015));
+        }).describe("send no DATA in the grant whose CTS cannot cover it").within(0.00015));
         test.once(burstRts().assertEvent([evidence](const MatchContext& c) {
             auto previous = evidence->grant;
             evidence->grant = procedure()->getStart();
@@ -118,8 +134,11 @@ static ProtocolTest testBurst(const char *name, Reservation reservation)
             auto previousReservationEnd = number == 0 ? evidence->ctsReservationEnd : evidence->dataReservationEnd;
             evidence->dataEnd = c.event.time + mode->getDuration(packet->getDataLength());
             evidence->dataReservationEnd = evidence->dataEnd + header->getDurationField();
-            if (number == 0)
+            if (number == 0) {
                 evidence->sequence = header->getSequenceNumber().get();
+                evidence->originator = header->getTransmitterAddress();
+                evidence->recipient = header->getReceiverAddress();
+            }
             if (header->getSequenceNumber().get() != evidence->sequence || header->getFragmentNumber() != number ||
                 header->getAckPolicy() != BLOCK_ACK ||
                 header->getMoreFragments() != (reservation != Reservation::UNFRAGMENTED && number != 2) ||
@@ -129,19 +148,19 @@ static ProtocolTest testBurst(const char *name, Reservation reservation)
             if (!sameGrant)
                 return procedure()->getStart() > evidence->grant && c.event.time > previousEnd + mode->getSifsTime();
             bool withinReservation = procedure()->getStart() == evidence->grant && c.event.time == previousEnd + mode->getSifsTime() &&
-                evidence->dataEnd <= previousReservationEnd && evidence->dataEnd <= evidence->ctsReservationEnd;
+                evidence->dataEnd <= previousReservationEnd;
             if (procedure()->getProtectionMechanism() == TxopProcedure::SINGLE_PROTECTION)
-                return withinReservation && evidence->dataReservationEnd <= evidence->ctsReservationEnd;
+                return withinReservation;
             auto previousHolderEnd = evidence->holderReservationEnd;
             evidence->holderReservationEnd = evidence->dataReservationEnd;
-            return withinReservation && evidence->dataReservationEnd >= previousHolderEnd &&
+            return withinReservation && evidence->dataEnd <= evidence->ctsReservationEnd &&
+                evidence->dataReservationEnd >= previousHolderEnd &&
                 evidence->dataReservationEnd < previousHolderEnd + SimTime(1, SIMTIME_US);
         });
     };
-    bool multipleProtection = std::string(procedure()->par("protectionMechanism").stringValue()) == "multiple";
     bool boundaryShortage = multipleProtection && (reservation == Reservation::BOUNDARY_LEADING_SIFS ||
         reservation == Reservation::BOUNDARY_EQUAL || reservation == Reservation::BOUNDARY_SHORT);
-    bool sameGrantFeedback = !shortenedCts && !boundaryShortage;
+    bool sameGrantFeedback = !(shortenedCts && multipleProtection) && !boundaryShortage;
     test.once(data(0, true, true).describe("send the first Basic DATA at SIFS and reserve the next transmission").within(0.001));
     if (reservation != Reservation::UNFRAGMENTED) {
         test.once(data(1, true, true).describe("continue the same MSDU after SIFS").within(0.001));
@@ -154,11 +173,12 @@ static ProtocolTest testBurst(const char *name, Reservation reservation)
         auto mode = packet->getTag<Ieee80211ModeReq>()->getMode();
         auto sifs = mode->getSifsTime();
         evidence->feedbackGrant = procedure()->getStart();
-        if (bar->getStartingSequenceNumber().get() != evidence->sequence)
+        if (bar->getStartingSequenceNumber().get() != evidence->sequence || bar->getTidInfo() != 6 ||
+                bar->getFragmentNumber() != 0 || bar->getTransmitterAddress() != evidence->originator ||
+                bar->getReceiverAddress() != evidence->recipient)
             return false;
         auto barEnd = c.event.time + mode->getDuration(packet->getDataLength());
         auto reservationEnd = barEnd + bar->getDurationField();
-        evidence->nominalFeedbackReplyStart = barEnd + sifs;
         evidence->feedbackReservationEnd = reservationEnd;
         if (!sameGrantFeedback)
             return evidence->feedbackGrant == c.event.time && evidence->feedbackGrant > evidence->grant &&
@@ -168,30 +188,70 @@ static ProtocolTest testBurst(const char *name, Reservation reservation)
                 reservationEnd >= evidence->holderReservationEnd &&
                 reservationEnd < evidence->holderReservationEnd + SimTime(1, SIMTIME_US);
         return evidence->feedbackGrant == evidence->grant && c.event.time == evidence->dataEnd + sifs &&
-            reservationEnd <= evidence->dataReservationEnd && reservationEnd <= evidence->ctsReservationEnd;
-    }).describe("send the Basic BAR at SIFS only when the reservation covers its reply").within(0.01));
-    if (multipleProtection) {
+            reservationEnd <= evidence->dataReservationEnd;
+    }).capture("openingRequestTree", captureOpeningRequest)
+        .describe("send the Basic BAR at SIFS only when the reservation covers its reply").within(0.01));
+    auto expectReply = [&](bool originalGrant, bool lostReply) {
+        test.once(openingTransmissionStarted().assertEvent([evidence](const MatchContext& c) {
+            evidence->barTransmissionEnd = openingTransmission(c)->getEndTime();
+            return true;
+        }).describe("measure the selected BAR transmission at the station"));
+        test.once(selectedOpeningRequestAtAp().assertEvent([evidence](const MatchContext& c) {
+            auto bar = c.event.packet->peekAtFront<Ieee80211BasicBlockAckReq>();
+            auto end = c.event.packet->getTag<SignalTimeInd>()->getEndTime();
+            evidence->barPropagation = end - evidence->barTransmissionEnd;
+            evidence->feedbackReplyStart = end + c.event.packet->getTag<Ieee80211ModeInd>()->getMode()->getSifsTime();
+            return evidence->barPropagation >= SIMTIME_ZERO &&
+                bar->getStartingSequenceNumber().get() == evidence->sequence && bar->getTidInfo() == 6 &&
+                bar->getFragmentNumber() == 0 && bar->getTransmitterAddress() == evidence->originator &&
+                bar->getReceiverAddress() == evidence->recipient;
+        }).describe("the AP receives the selected Basic BAR").within(0.002));
         test.once(on("ap.wlan[0].mac").signal("packetSentToLower").filterPacket("has(Ieee80211BasicBlockAck)")
-            .assertEvent([evidence, sameGrantFeedback](const MatchContext& c) {
-                auto packet = c.event.packet;
-                auto mode = packet->getTag<Ieee80211ModeReq>()->getMode();
-                auto nominalReplyEnd = evidence->nominalFeedbackReplyStart + mode->getDuration(packet->getDataLength());
-                return packet->peekAtFront<Ieee80211BasicBlockAck>()->getStartingSequenceNumber().get() == evidence->sequence &&
-                    nominalReplyEnd <= evidence->feedbackReservationEnd &&
-                    (!sameGrantFeedback || (nominalReplyEnd <= evidence->holderReservationEnd && nominalReplyEnd <= evidence->ctsReservationEnd));
-            }).describe("fit the BAR, SIFS and actual reply airtime within the applicable reservations").within(0.01));
-    }
+            .assertEvent([evidence](const MatchContext& c) {
+                auto ba = c.event.packet->peekAtFront<Ieee80211BasicBlockAck>();
+                return ba->getStartingSequenceNumber().get() == evidence->sequence && ba->getTidInfo() == 6 &&
+                    ba->getFragmentNumber() == 0 && ba->getTransmitterAddress() == evidence->recipient &&
+                    ba->getReceiverAddress() == evidence->originator;
+            }).capture(lostReply ? "lostReplyTree" : "replyTree", captureOpeningRequest)
+            .describe("the AP submits feedback for the selected Basic BAR").within(0.001));
+        test.once(on("ap.wlan[0].radio").signal("transmissionStateChanged")
+            .filterValue(IRadio::TRANSMISSION_STATE_TRANSMITTING)
+            .assertEvent([=](const MatchContext& c) {
+                auto reply = openingTransmission(c);
+                if (!reply || reply->getPacket()->getTreeId() != c.get(lostReply ? "lostReplyTree" : "replyTree").intValue() ||
+                        reply->getStartTime() != evidence->feedbackReplyStart)
+                    return false;
+                // Duration is the occupied exchange interval at the BAR sender.
+                // Project the observed AP PPDU into that timeline using measured propagation.
+                auto reservedEnd = reply->getEndTime() - evidence->barPropagation;
+                return reservedEnd <= evidence->feedbackReservationEnd &&
+                    (!(multipleProtection && originalGrant) ||
+                     (reservedEnd <= evidence->holderReservationEnd && reservedEnd <= evidence->ctsReservationEnd));
+            }).describe("the actual AP response starts after SIFS and fits the reservations").within(0.001));
+    };
+    expectReply(sameGrantFeedback, reservation == Reservation::LOST_BLOCK_ACK);
     if (reservation == Reservation::LOST_BLOCK_ACK) {
+        test.meanwhile(never(received().filterPacket("has(Ieee80211BasicBlockAck)")
+            .filterEvent([](const MatchContext& c) { return c.event.treeId == c.get("lostReplyTree").intValue(); })
+            .describe("receive the intentionally lost first Block Ack").within(0.002)));
         test.once(sent().filterPacket("has(Ieee80211BasicBlockAckReq)").assertEvent([evidence](const MatchContext& c) {
             evidence->feedbackGrant = procedure()->getStart();
+            auto bar = c.event.packet->peekAtFront<Ieee80211BasicBlockAckReq>();
+            auto mode = c.event.packet->getTag<Ieee80211ModeReq>()->getMode();
+            evidence->feedbackReservationEnd = c.event.time + mode->getDuration(c.event.packet->getDataLength()) + bar->getDurationField();
             return evidence->feedbackGrant == c.event.time && evidence->feedbackGrant > evidence->grant &&
-                c.event.packet->peekAtFront<Ieee80211BasicBlockAckReq>()->getStartingSequenceNumber().get() == evidence->sequence;
-        }).describe("retry the Basic BAR in a fresh grant after the response is lost").within(0.02));
+                bar->getStartingSequenceNumber().get() == evidence->sequence;
+        }).capture("openingRequestTree", captureOpeningRequest)
+            .describe("retry the Basic BAR in a fresh grant after the response is lost").within(0.02));
+        expectReply(false, false);
     }
     test.once(received().filterPacket("has(Ieee80211BasicBlockAck)").assertEvent([=](const MatchContext& c) {
         auto ba = c.event.packet->peekAtFront<Ieee80211BasicBlockAck>();
         auto bitmap = ba->getBlockAckBitmap(0);
-        return procedure()->getStart() == evidence->feedbackGrant && ba->getStartingSequenceNumber().get() == evidence->sequence &&
+        return procedure()->getStart() == evidence->feedbackGrant && c.event.treeId == c.get("replyTree").intValue() &&
+            isIntactBlockAckTestFrame(c.event.packet) && ba->getStartingSequenceNumber().get() == evidence->sequence &&
+            ba->getTidInfo() == 6 && ba->getFragmentNumber() == 0 && ba->getTransmitterAddress() == evidence->recipient &&
+            ba->getReceiverAddress() == evidence->originator &&
             bitmap.getBit(0) && bitmap.getBit(1) == (reservation != Reservation::UNFRAGMENTED) &&
             bitmap.getBit(2) == (reservation != Reservation::TWO_BUFFERS && reservation != Reservation::UNFRAGMENTED);
     }).describe("acknowledge exactly the fragments sent in the block").within(0.001));
@@ -241,7 +301,7 @@ Define_ProtocolTest(wifi_basic_zero_txop_slow_reply_fresh_grant) { return testBu
 *.sta1.app[1].startTime = 1.020001s
 *.sta1.app[1].sendInterval = 1us
 *.sta1.app[1].stopTime = 1.0200025s
-*.sta1.wlan[0].mac.hcf.rateSelection.dataFrameBitrate = 6.5Mbps
+*.sta1.wlan[0].mac.hcf.rateSelection.dataFrameBitrate = ${case} == "wifi_basic_zero_txop_slow_ht_reply" ? 6.5Mbps : 6Mbps
 *.sta1.wlan[0].mac.hcf.edca.edcaf[3].txopProcedure.txopLimit = 0s
 *.sta1.wlan[0].mac.hcf.zeroLimitBasicBlockAckAirtimeBound = ${62us,62us,62us,62us,62us,62us,62us,62us,62us,62us,0s,0s,78us ! case}
 **.hcf.recipientBlockAckAgreementPolicy.maximumAllowedBufferSize = ${64,64,64,2,64,64,64,64,64,64,64,64,64 ! case}
@@ -250,6 +310,10 @@ Define_ProtocolTest(wifi_basic_zero_txop_slow_reply_fresh_grant) { return testBu
 **.hcf.originatorMacDataService.msduAggregationPolicy.typename = ""
 **.hcf.rtsPolicy.rtsThreshold = 3000B
 sim-time-limit = 1.1s
+# The forced HT reply remains a model-specific compatibility control.
+**.wlan[*].opMode = ${case} == "wifi_basic_zero_txop_slow_ht_reply" ? "n(mixed-2.4Ghz)" : "a"
+**.bandName = ${case} == "wifi_basic_zero_txop_slow_ht_reply" ? "2.4 GHz" : "5 GHz (mapped 20 MHz)"
+**.wlan[*].radio.channelNumber = 0
 include ../../ini/_blockackLifecycle.ini
 
 %contains: stdout

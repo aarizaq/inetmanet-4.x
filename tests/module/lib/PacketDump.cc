@@ -563,11 +563,9 @@ void PacketDump::tcpDump(bool l2r, const char *label, const Ptr<const tcp::TcpHe
         out << ". ";
     }
 
-    // data-seqno
-    if (payloadLength > 0 || tcpHeader->getSynBit()) {
-        out << tcpHeader->getSequenceNo() << ":" << tcpHeader->getSequenceNo() + payloadLength;
-        out << "(" << payloadLength << ") ";
-    }
+    // data-seqno: every segment, also a pure ACK, a bare RST and a bare FIN, so that a test can check its sequence number
+    out << tcpHeader->getSequenceNo() << ":" << tcpHeader->getSequenceNo() + payloadLength;
+    out << "(" << payloadLength << ") ";
 
     // ack
     if (tcpHeader->getAckBit())
@@ -598,16 +596,23 @@ void PacketDump::tcpDump(bool l2r, const char *label, const Ptr<const tcp::TcpHe
                 const TcpOption *option = tcpHeader->getHeaderOption(i);
                 switch (option->getKind()) {
                     case TCPOPTION_END_OF_OPTION_LIST:
+                        // each End of Option List byte, so that the padding of the option area shows (RFC 9293 section 3.1)
+                        out << " EOL";
                         break;
                     case TCPOPTION_NO_OPERATION:
                         out << " NOP";
                         break;
-                    case TCPOPTION_MAXIMUM_SEGMENT_SIZE:
-                        out << " MaxSegSize";
+                    case TCPOPTION_MAXIMUM_SEGMENT_SIZE: {
+                        auto mssOpt = check_and_cast<const TcpOptionMaxSegmentSize *>(option);
+                        out << " MaxSegSize(" << mssOpt->getMaxSegmentSize() << ")";
                         break;
-                    case TCPOPTION_WINDOW_SCALE:
-                        out << " WinScale";
+                    }
+                    case TCPOPTION_WINDOW_SCALE: {
+                        // the shift count of RFC 7323 section 2.2
+                        auto wsOpt = check_and_cast<const TcpOptionWindowScale *>(option);
+                        out << " WinScale(" << wsOpt->getWindowScale() << ")";
                         break;
+                    }
                     case TCPOPTION_SACK_PERMITTED:
                         out << " SackPermitted";
                         break;

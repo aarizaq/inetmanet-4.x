@@ -1,6 +1,58 @@
 %description:
+The delayed station senses an on-air DATA PPDU below its decoding
+sensitivity and defers until the energy ceases.
 
-Carrier sense test for Ieee80211 out of range concurrent and delayed mutual transmission.
+%file: CarrierSenseTestMedium.cc
+
+#include "../../lib/WifiCarrierSenseAudit.h"
+#include "inet/common/INETMath.h"
+#include "inet/linklayer/ieee80211/mac/Ieee80211Frame_m.h"
+#include "inet/physicallayer/wireless/common/base/packetlevel/PhysicalLayerDefs.h"
+#include "inet/physicallayer/wireless/common/contract/packetlevel/IScalarSignalAnalogModel.h"
+#include "inet/physicallayer/wireless/common/medium/RadioMedium.h"
+#include "inet/physicallayer/wireless/ieee80211/packetlevel/Ieee80211Radio.h"
+
+using namespace inet;
+using namespace inet::ieee80211;
+using namespace inet::physicallayer;
+
+class CarrierSenseTestMedium : public RadioMedium
+{
+  protected:
+    mutable int host1DataDecisions = 0;
+
+    void finish() override
+    {
+        RadioMedium::finish();
+        ASSERT(host1DataDecisions > 0);
+    }
+
+  public:
+    bool isReceptionAttempted(const IRadio *receiver, const ITransmission *transmission,
+            IRadioSignal::SignalPart part) const override
+    {
+        bool attempted = RadioMedium::isReceptionAttempted(receiver, transmission, part);
+        if (receiver == dynamic_cast<IRadio *>(getModuleByPath("^.host2.wlan[0].radio")) &&
+                transmission->getTransmitterRadio() == dynamic_cast<IRadio *>(getModuleByPath("^.host1.wlan[0].radio"))) {
+            std::unique_ptr<Packet> packet(transmission->getPacket()->dup());
+            Ieee80211Radio::popIeee80211PhyHeaderAtFront(packet.get());
+            auto header = dynamicPtrCast<const Ieee80211DataHeader>(packet->peekAtFront<Ieee80211MacHeader>());
+            if (header != nullptr && header->getReceiverAddress() == MacAddress("02:00:00:00:00:02")) {
+                const auto *analog = dynamic_cast<const IScalarSignalAnalogModel *>(getReception(receiver, transmission)->getAnalogModel());
+                ASSERT(analog != nullptr);
+                ASSERT(analog->getPower() < mW(math::dBmW2mW(-60)));
+                ASSERT(analog->getPower() > mW(math::dBmW2mW(-100)));
+                ASSERT(!receiver->getReceiver()->computeIsReceptionPossible(getListening(receiver, transmission),
+                        getReception(receiver, transmission), part));
+                ASSERT(!attempted);
+                host1DataDecisions++;
+            }
+        }
+        return attempted;
+    }
+};
+
+Define_Module(CarrierSenseTestMedium);
 
 %file: test.ned
 
@@ -8,13 +60,27 @@ import inet.networklayer.configurator.ipv4.Ipv4NetworkConfigurator;
 import inet.node.inet.AdhocHost;
 import inet.physicallayer.wireless.ieee80211.packetlevel.Ieee80211ScalarRadioMedium;
 
+module CarrierSenseTestMedium extends Ieee80211ScalarRadioMedium
+{
+    parameters:
+        @class(::CarrierSenseTestMedium);
+}
+
+simple WifiCarrierSenseAudit {
+    parameters:
+        @class(::inet::ieee80211::WifiCarrierSenseAudit);
+        bool simultaneous = default(false);
+        bool energyOnly = default(false);
+}
+
 network Test
 {
     submodules:
-        radioMedium: Ieee80211ScalarRadioMedium;
+        radioMedium: CarrierSenseTestMedium;
         configurator: Ipv4NetworkConfigurator;
         host1: AdhocHost;
         host2: AdhocHost;
+        audit: WifiCarrierSenseAudit;
 }
 
 %inifile: omnetpp.ini
@@ -22,8 +88,7 @@ network Test
 [General]
 record-vector-results = false
 network = Test
-sim-time-limit = 100us
-record-eventlog = true
+sim-time-limit = 5ms
 ned-path = .;../../../../src
 cmdenv-express-mode = false
 
@@ -39,9 +104,21 @@ cmdenv-express-mode = false
 
 # mac
 **.contention.initialChannelBusy = false
+**.contention.backoffOptimization = false
+**.mac.dcf.channelAccess.cwMin = 0
+**.mac.dcf.channelAccess.cwMax = 0
+**.wlan[0].opMode = "g(erp)"
+**.wlan[0].bitrate = 6Mbps
+**.wlan[0].mac.qosStation = false
+**.mac.dcf.rtsPolicy.rtsThreshold = 3000B
+*.radioMedium.propagation.typename = "ConstantTimePropagation"
+*.radioMedium.propagation.propagationTime = 2us
 
 # radio
 **.radio.receiver.energyDetection = -100dBm
+*.host2.wlan[0].radio.receiver.sensitivity = -60dBm
+*.audit.energyOnly = true
+*.host2.wlan[0].address = "02:00:00:00:00:02"
 
 # ping app
 *.host*.numApps = 1
@@ -60,17 +137,9 @@ cmdenv-express-mode = false
 *.host1.app[0].startTime = 0s
 *.host2.app[0].startTime = 3us
 
-%#--------------------------------------------------------------------------------------------------------------
-%# remove colorizing
-%subst: /\x1B\[[0-9;]*m//
-%#--------------------------------------------------------------------------------------------------------------
-%contains: results/General-#0.elog
-not attempting
-%#--------------------------------------------------------------------------------------------------------------
-%contains-regex: stdout
-Changing radio reception state from IDLE to BUSY\.
-%#--------------------------------------------------------------------------------------------------------------
-%postrun-command: grep "undisposed object:" test.out > test_undisposed.out || true
-%not-contains: test_undisposed.out
-undisposed object: (
-%#--------------------------------------------------------------------------------------------------------------
+%contains: stdout
+Selected carrier-sense timings verified.
+%not-contains: stdout
+undisposed object:
+%not-contains: stderr
+undisposed object:

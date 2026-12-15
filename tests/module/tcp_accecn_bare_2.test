@@ -1,8 +1,15 @@
 %description:
-Tests that the ACK of a time-wait socket carries no AccECN option either, as
-the ACK of Linux tcp_v4_send_ack(), which writes only the timestamp option.
-The scenario is that of tcp_accecn_10 with the AccECN option of Linux: the other
-segments carry the option, and the ACK in TIME_WAIT carries none.
+Tests that with accEcnBareTimeWaitAck=true the ACK of a time-wait socket
+carries neither the ACE field nor the AccECN option, as the ACK of Linux
+tcp_v4_send_ack(), which sets only the ACK bit and writes only the timestamp
+option (tcp_ipv4.c:925-945); Tcp.ned:572 says both, and Tcp.ned:571 leaves
+these ACKs out of the option of accEcnOptionPolicy "linux". RFC 9768 asks for
+the ACE field on each ACK with SYN=0 (section 3.2.2.2: MUST,
+rfc9768.txt:1331-1334), so the value true departs from that MUST. The
+scenario is that of tcp_accecn_10, without the deletion, and with the AccECN
+option of Linux: the other segments carry the option and the ACE field, and
+A005, the ACK of the FIN of the server, which the time-wait socket of the
+fully closed client sends (see tcp_accecn_10), carries neither.
 
 %inifile: omnetpp.ini
 [General]
@@ -39,9 +46,9 @@ while($sor = <FILE>)
 %postrun-command:  perl ./postrun.pl
 %#--------------------------------------------------------------------------------------------------------------
 %contains: postrun-command(1).out
-[3.001 B004] A.1000 < B.2000: A F E N ack 1002 win 16384   Option(s): NOP AccECN1(e1b=1,ceb=0,e0b=1001)
+[3.001 B004] A.1000 < B.2000: A F E N 501:501(0) ack 1002 win 16384   Option(s): NOP AccECN1(e1b=1,ceb=0,e0b=1001)
 cli_tcp: FIN_WAIT_2 --> TIME_WAIT  (on RCV_FIN)
-[3.003 A005] A.1000 > B.2000: A ack 502 win 16384 
+[3.003 A005] A.1000 > B.2000: A 1002:1002(0) ack 502 win 16384 
 srv_tcp: LAST_ACK --> CLOSED  (on RCV_ACK)
 %#--------------------------------------------------------------------------------------------------------------
 %postrun-command: grep "undisposed object:" test.out > test_undisposed.out || true

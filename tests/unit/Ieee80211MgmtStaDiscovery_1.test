@@ -56,8 +56,8 @@ static Ptr<Ieee80211BeaconFrame> makeDiscovery(bool probeResponse, int channelNu
     return body;
 }
 
-static void storeSerializedDiscovery(TestIeee80211MgmtSta& sta, const Ptr<Ieee80211BeaconFrame>& original,
-        const MacAddress& address)
+static bool storeSerializedDiscovery(TestIeee80211MgmtSta& sta, const Ptr<Ieee80211BeaconFrame>& original,
+        const MacAddress& address, int receivedChannelIndex)
 {
     Packet packet("discovery", original);
     auto bytes = packet.peekAllAsBytes()->getBytes();
@@ -68,22 +68,12 @@ static void storeSerializedDiscovery(TestIeee80211MgmtSta& sta, const Ptr<Ieee80
         decoded = encoded.popAtFront<Ieee80211ProbeResponseFrame>(B(bytes.size()));
     else
         decoded = encoded.popAtFront<Ieee80211BeaconFrame>(B(bytes.size()));
-    if (original->getHtOperationPresent()) {
-        const auto *band = &physicallayer::Ieee80211CompliantBands::band2_4GHz;
-        physicallayer::Ieee80211Channel channel(band, band->getChannelIndex(original->getHtOperation().primaryChannel));
-        encoded.addTag<physicallayer::Ieee80211ChannelInd>()->setChannel(&channel);
-        auto header = makeShared<Ieee80211MgmtHeader>();
-        header->setTransmitterAddress(address);
-        sta.storeAPInfo(&encoded, header, decoded);
-    }
-    else {
-        const auto *band = &physicallayer::Ieee80211CompliantBands::band2_4GHz;
-        physicallayer::Ieee80211Channel channel(band, band->getChannelIndex(original->getChannelNumber()));
-        encoded.addTag<physicallayer::Ieee80211ChannelInd>()->setChannel(&channel);
-        auto header = makeShared<Ieee80211MgmtHeader>();
-        header->setTransmitterAddress(address);
-        sta.storeAPInfo(&encoded, header, decoded);
-    }
+    const auto *band = &physicallayer::Ieee80211CompliantBands::band2_4GHz;
+    physicallayer::Ieee80211Channel channel(band, receivedChannelIndex);
+    encoded.addTag<physicallayer::Ieee80211ChannelInd>()->setChannel(&channel);
+    auto header = makeShared<Ieee80211MgmtHeader>();
+    header->setTransmitterAddress(address);
+    return sta.storeAPInfo(&encoded, header, decoded);
 }
 
 static bool storePacketDomainDiscovery(TestIeee80211MgmtSta& sta, const Ptr<Ieee80211BeaconFrame>& body,
@@ -93,8 +83,9 @@ static bool storePacketDomainDiscovery(TestIeee80211MgmtSta& sta, const Ptr<Ieee
     Packet packet("packet-domain-discovery", body);
     packet.addTag<SignalPowerInd>()->setPower(mW(signalPowerMilliwatts));
     const auto *band = &physicallayer::Ieee80211CompliantBands::band2_4GHz;
-    int channelIndex = body->getHtOperationPresent() ?
-            (receivedChannelIndex >= 0 ? receivedChannelIndex : band->getChannelIndex(body->getHtOperation().primaryChannel)) : 0;
+    int channelIndex = receivedChannelIndex;
+    if (channelIndex < 0)
+        channelIndex = body->getHtOperationPresent() ? band->getChannelIndex(body->getHtOperation().primaryChannel) : 0;
     physicallayer::Ieee80211Channel channel(band, channelIndex);
     if (addChannelInd)
         packet.addTag<physicallayer::Ieee80211ChannelInd>()->setChannel(&channel);
@@ -112,23 +103,34 @@ const MacAddress legacyAddress("02:00:00:00:00:03");
 
 // HT Operation carries the standards-facing primary channel (Table 9-230/11.14),
 // which is converted to the internal received channel index.
-storeSerializedDiscovery(sta, makeDiscovery(false, 0, 6, true), beaconAddress);
-ASSERT(sta.lookupAP(beaconAddress)->channel == 6);
+if (!storeSerializedDiscovery(sta, makeDiscovery(false, 6, 6, true), beaconAddress, 6) ||
+        sta.lookupAP(beaconAddress)->channel != 6)
+    throw cRuntimeError("A valid Beacon must populate its HT primary channel");
 sta.changeChannel(sta.lookupAP(beaconAddress)->channel);
 ASSERT(sta.changedChannel == 6);
 
 // Probe Response follows the same discovery rule. Its concrete subtype is
-// decoded above, and the serialized DSSS channel field is ignored in favor
-// of HT Operation.
-storeSerializedDiscovery(sta, makeDiscovery(true, 3, 13, true), probeAddress);
-ASSERT(sta.lookupAP(probeAddress)->channel == 13);
+// decoded independently of Beacon reception.
+if (!storeSerializedDiscovery(sta, makeDiscovery(true, 13, 13, true), probeAddress, 13) ||
+        sta.lookupAP(probeAddress)->channel != 13)
+    throw cRuntimeError("A valid Probe Response must populate its HT primary channel");
 sta.changeChannel(sta.lookupAP(probeAddress)->channel);
 ASSERT(sta.changedChannel == 13);
 
-// When both packet-domain fields are available, the HT primary remains the
-// deterministic authority even if the legacy field disagrees.
-storePacketDomainDiscovery(sta, makeDiscovery(true, 3, 13, true), probeAddress);
-ASSERT(sta.lookupAP(probeAddress)->channel == 13);
+// Model input controls deliberately supply conflicting channel fields.
+// The received channel must agree with HT Operation, and an accepted refresh
+// must actually replace the previous cached channel and advertisement.
+const MacAddress mismatchedAddress("02:00:00:00:00:04");
+if (storeSerializedDiscovery(sta, makeDiscovery(false, 6, 6, true), mismatchedAddress, 7) ||
+        sta.lookupAP(mismatchedAddress))
+    throw cRuntimeError("A Beacon whose HT primary and received channels differ must not populate the AP cache");
+auto conflictingRefresh = makeDiscovery(true, 3, 11, true);
+if (!storePacketDomainDiscovery(sta, conflictingRefresh, probeAddress, 11) ||
+        sta.lookupAP(probeAddress)->channel != 11 || sta.lookupAP(probeAddress)->htOperation.primaryChannel != 11)
+    throw cRuntimeError("An accepted refresh must use its validated HT primary over the conflicting legacy channel");
+if (!storePacketDomainDiscovery(sta, makeDiscovery(true, 13, 13, true), probeAddress, 13) ||
+        sta.lookupAP(probeAddress)->channel != 13)
+    throw cRuntimeError("The follow-up valid Probe Response must restore the previous channel");
 
 // Invalid refreshes are rejected without changing the existing cached AP or
 // raising a runtime error at the peer-input boundary.
@@ -266,22 +268,22 @@ ASSERT(sta.lookupAP(probeAddress)->channel == 12);
 
 // Without HT Operation, convert Current Channel to the internal index in both
 // the packet and byte domains, including internal index zero (wire channel 1).
-storePacketDomainDiscovery(sta, makeDiscovery(false, 7, 0, false), legacyAddress);
+ASSERT(storePacketDomainDiscovery(sta, makeDiscovery(false, 7, 0, false), legacyAddress, 3));
 ASSERT(sta.lookupAP(legacyAddress)->channel == 7);
-storePacketDomainDiscovery(sta, makeDiscovery(false, 0, 0, false), legacyAddress);
+ASSERT(storePacketDomainDiscovery(sta, makeDiscovery(false, 0, 0, false), legacyAddress, 3));
 ASSERT(sta.lookupAP(legacyAddress)->channel == 0);
-storeSerializedDiscovery(sta, makeDiscovery(false, 7, 0, false), legacyAddress);
+ASSERT(storeSerializedDiscovery(sta, makeDiscovery(false, 7, 0, false), legacyAddress, 3));
 ASSERT(sta.lookupAP(legacyAddress)->channel == 7);
-storeSerializedDiscovery(sta, makeDiscovery(true, 0, 0, false), legacyAddress);
+ASSERT(storeSerializedDiscovery(sta, makeDiscovery(true, 0, 0, false), legacyAddress, 3));
 ASSERT(sta.lookupAP(legacyAddress)->channel == 0);
 auto absentChannel = makeDiscovery(false, 0, 0, false);
 absentChannel->setChannelNumber(-1);
-ASSERT(storePacketDomainDiscovery(sta, absentChannel, legacyAddress));
-ASSERT(sta.lookupAP(legacyAddress)->channel == 0);
+ASSERT(storePacketDomainDiscovery(sta, absentChannel, legacyAddress, 4));
+ASSERT(sta.lookupAP(legacyAddress)->channel == 4);
 auto invalidChannel = makeDiscovery(false, 0, 0, false);
 invalidChannel->setChannelNumber(99);
-ASSERT(!storePacketDomainDiscovery(sta, invalidChannel, legacyAddress));
-ASSERT(sta.lookupAP(legacyAddress)->channel == 0);
+ASSERT(!storePacketDomainDiscovery(sta, invalidChannel, legacyAddress, 3));
+ASSERT(sta.lookupAP(legacyAddress)->channel == 4);
 
 EV << "Serialized HT discovery channel and legacy fallback checks passed.\n";
 

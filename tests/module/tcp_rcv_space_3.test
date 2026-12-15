@@ -43,17 +43,25 @@ cmdenv-log-prefix="[%c]: "
 *.srv_app.tClose=-1s
 
 *.*_tcp.typename = "LinuxTcp"
-*.srv_app.statusRequestScript="1.5"
+*.srv_app.statusRequestScript="0.5,1.5"
 sim-time-limit = 3s
 
 %#--------------------------------------------------------------------------------------------------------------
-%contains: stdout
-[]: Tcp Header Option WS(=10) sent, WS (ws_enabled) is set to 0
-%contains: stdout
-[]: Tcp Header Option WS(=10) sent, WS (ws_enabled) is set to 1
+%# The shift of a window-scale option is the receiver's choice ("shift.cnt = R, where R is the value that the TCP
+%# would like to use for its receive window", rfc7323.txt:480-482). LinuxTcp follows Linux
+%# tcp_select_initial_window(): the shift of the largest buffer, ilog2(space) - 15 (tcp_output.c:263-269), 10 for
+%# receiveBufferMax, 32 MiB.
+%contains-regex: stdout
+\[0\.001 A001\] A\.1000 > B\.2000: S 0:0\(0\) win [0-9]+ +Option\(s\):[^\n]* WinScale\(10\)
+%contains-regex: stdout
+\[0\.003 B001\] A\.1000 < B\.2000: A S [0-9]+:[0-9]+\(0\) ack 1 win [0-9]+ +Option\(s\):[^\n]* WinScale\(10\)
 %contains: stdout
 []: Dynamic Right-Sizing: 28960 bytes read in one receive RTT
 []: Window auto-tuning: the receive buffer grows to 241300
+%# Before the transfer (the STATUS at 0.5 s), the buffer of the server is the default of Linux, tcp_rmem[1]
+%# ("sysctl_tcp_rmem[1] = 131072", tcp.c:5375); then Dynamic Right-Sizing grows it.
+%contains-regex: stdout
+\[\]: STATUS: skRcvbuf=131072\b
 %contains: stdout
 []: STATUS: skRcvbuf=8786678 sndbufLimited=0
 %#--------------------------------------------------------------------------------------------------------------

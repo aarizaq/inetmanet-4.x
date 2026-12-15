@@ -168,9 +168,9 @@ class TcpSetOptionCommand extends TcpCommand
 }
 
 //
-// SO_RCVBUF on an open connection: the receive buffer of the connection, in bytes, which the
-// option also locks, so the buffer no longer grows (Linux SOCK_RCVBUF_LOCK). A buffer
-// smaller than the queued data discards nothing.
+// SO_RCVBUF on an open connection: the receive buffer, in bytes, locked (Linux SOCK_RCVBUF_LOCK),
+// so it no longer grows. A smaller buffer discards no queued data; an arrival that it drops closes
+// the window at once (Linux ICSK_ACK_NOMEM): its right edge moves back, against RFC 9293 SHLD-14.
 //
 // @see ~TcpSocket::setReceiveBufferSize
 //
@@ -275,10 +275,12 @@ class TcpSetSynRetriesCommand extends TcpSetOptionCommand
 }
 
 // The application writer's blocked-on-send-buffer state (Linux SOCK_NOSPACE
-// while a blocking write waits in sk_stream_wait_memory): while set AND the
-// send queue has run dry, the connection accumulates SNDBUF_LIMITED chrono
-// time (tcpi_sndbuf_limited). Driven by the application layer, which is where
-// Linux's signal originates too.
+// while a blocking write waits in sk_stream_wait_memory). As Linux
+// tcp_cwnd_validate(), the SNDBUF_LIMITED chrono time (tcpi_sndbuf_limited)
+// starts only at a transmission of data while this state is set and the
+// congestion window does not limit the sender, and it stops when the send
+// and retransmission queues are empty. Driven by the application layer, which
+// is where Linux's signal originates too.
 class TcpSetWriterBlockedCommand extends TcpSetOptionCommand
 {
     bool blocked = false;
@@ -344,9 +346,9 @@ class TcpConnectInfo extends TcpCommand
 }
 
 //
-// Sent with message kind TCP_I_STATUS, in response to command TCP_C_STATUS.
-// For explanation of variables, see RFC 9293 or TcpStateVariables in
-// TcpConnection.h.
+// Sent with message kind TCP_I_STATUS, in response to command TCP_C_STATUS, also before the open,
+// as Linux TCP_INFO (RFC 9293 section 3.10.6 returns an error). For explanation of variables, see
+// RFC 9293 or TcpStateVariables in TcpConnection.h.
 //
 // @see ~TcpStatusInd, ~TcpCommandCode, ~ITcp
 //
@@ -451,8 +453,8 @@ class TcpStatusInfo extends TcpCommand
     // processAckInEstabEtc()/sendData() (INET-native bookkeeping, not a port of
     // Linux's tcpi_busy_time/tcpi_rwnd_limited, which are cumulative microseconds
     // from a kernel-internal chrono state machine this reimplements independently).
-    // sndbuf_limited has no INET analog and is not surfaced (INET's send queue is
-    // never actually blocking -- see notsentLowat/sendQueueLimit above).
+    // sndbufLimited follows TCP_CHRONO_SNDBUF_LIMITED of Linux; the application
+    // sets the blocked state (TcpSetWriterBlockedCommand).
     double busyTime;
     double rwndLimited;
     double sndbufLimited; // Linux tcpi_sndbuf_limited (TCP_CHRONO_SNDBUF_LIMITED), seconds -- see sndbufLimitedAccumulated

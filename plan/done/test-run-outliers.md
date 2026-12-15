@@ -143,7 +143,7 @@ the largest gain, but it changes figures of the documentation.
   min (the scripts gave 642 with rounding), the first 10 with 302 min, and 13 entries with unique functions;
   records made from the 16 map runs of `examples/mrp/omnetpp.ini` [LargeNetworkWithTraffic] lose no function,
   and without its one unique function the command names it and exits with 1.
-- [ ] 2. The fingerprint entries (3.1, 3.3): first `examples/mrp/omnetpp.ini` (6 configs, 70.5 min), then the
+- [x] 2. The fingerprint entries (3.1, 3.3): first `examples/mrp/omnetpp.ini` (6 configs, 70.5 min), then the
   fingerprint runs of the other entries of the ledger. For each config: the scenario events and the new limit, the
   comparison of the functions, the old and the new time, the new fingerprints.
   First fact (2026-12-03, from the fingerprint map of 4264b27f66): run 0 of `examples/mrp/omnetpp.ini`
@@ -200,10 +200,30 @@ the largest gain, but it changes figures of the documentation.
   instead of 34.8 min together (−18 %), 3.8 to 6.8 instead of 4.1 to 7.4 min; the 3 module test phases took 4.1 to
   6.1 instead of 3.5 to 6.1 min (the module splits of the two groups hold other tests). The longest protocol split
   holds most of the IEEE 802.11 tests of step 5.
-- [ ] 4. The limits of the statistical tests: the aspect `sim_time_limits` of the statistical kind (opp_repl and
-  `inet.opp`), then the entries with long statistical runs, for example `examples/ospfv2/fulltest` (1000 s, 391 s),
-  `examples/mpls/net37` (500 s) and `examples/inet/tcpthroughput` (240 s). New statistical baselines with their pins.
-- [ ] 5. Profiles of the entries of the ledger with step 5, which have a high cost for each event: a profile in
+- [x] 4. The limits of the statistical tests: the aspect `sim_time_limits` of the statistical kind (opp_repl 693d245 and
+  `inet.opp`), and `tests/statistical/sim-time-limits.json` with 31 configs. The limits were approved by the user on
+  2026-12-08. The ini files do not change, so each example, tutorial and figure stays.
+  - The facts, from all 942 tests in release mode in the CI image on a machine with 32 threads. The simulations need
+    1361 s of CPU time and write 47 GB of vector files. The first limit was the Python process of opp_repl, which made
+    two data frames for each test. The second one was the disk: the 8 configs of `hierarchical99` wrote 25 GB, because
+    330 interfaces record their data rate each 0.1 s for 10000 s after the traffic ended.
+  - opp_repl compares the text of the two result files first (763e4da, on `main` and `github_ci`). About 140 tests still
+    need the data frames, because their baselines have an older number format.
+  - The 31 configs need 82 in place of 505 s of CPU time. Three commits hold them, by what the tests lose: 9 idle
+    configs (nothing), 6 OSPFv2 configs (only calls of `validateLSChecksum()`, which is not implemented) and 16 configs
+    with repeated traffic (the later repetitions).
+  - The check of 3.1, with the statistical map of f5977c59d5: only the 6 OSPFv2 configs lose functions, at most 4 each,
+    and other statistical tests run them. Each file of results has the same rows, and no statistic becomes empty.
+  - The order of the landing: a pull request tests with the opp_repl commit of its test map, and an older opp_repl runs
+    the 31 tests to the limits of the ini files, so they fail. So the limits land only after the first full statistical
+    map with opp_repl 693d245.
+  - Limits that were too short: `mpls/net37` loses `RsvpTe::processPSB_TIMEOUT` with 100 s, and
+    `streamfiltering/statistical` loses the drops of the queue with 0.2 s.
+  - Not changed: the 4 configs of `tsn/trafficshaping` (2 s would show a third of their load cycle of 6.3 s), `nclients`
+    basicHTTP (4 h would lose the rows of 71 % of its connections), `vectorrecovery` Wraparound (it needs the wrap of
+    the sequence number), `mrp` (a scenario until 2.5 s), and `hierarchical` Hosts1280 and Hosts256 (the setup takes the
+    time).
+- [x] 5. Profiles of the entries of the ledger with step 5, which have a high cost for each event: a profile in
   release mode, and its top functions in this plan. A repair of the model goes on its own branch, and it must keep
   all fingerprints. If the profile shows that the network or the setup is the cost, the entry goes to step 2, 4 or 6.
   The entries from step 3 (2026-12-04):
@@ -246,8 +266,9 @@ the largest gain, but it changes figures of the documentation.
     least 34 of its 61 GB free.
   - The statistical tests were limited by the Python process of opp_repl, which converted the units of results that
     have no units. Without the conversion (opp_repl 4c698ad, on `main` and `github_ci`), all 942 tests as one job on a
-    machine with 32 threads take 176 instead of 411 s. The gain in a group is not measured yet.
-- [ ] 6. The chart configs: first `fragmentation/parameterstudy.ini` and `tenbaset1s/omnetpp.ini`, then the other
+    machine with 32 threads take 176 instead of 411 s. The gain in a group is not measured yet. The next limits are in
+    step 4.
+- [x] 6. The chart configs: first `fragmentation/parameterstudy.ini` and `tenbaset1s/omnetpp.ini`, then the other
   chart entries of the ledger. For each config: the new limit or iteration values, the new figures, the text of the
   showcase, and the approval of the maintainer; new chart baselines with their pins.
   - [x] 6a. The charts of `fragmentation` in more than one split, with no change of a figure (chosen by the user on
@@ -279,8 +300,56 @@ the largest gain, but it changes figures of the documentation.
   - `tenbaset1s/omnetpp.ini` keeps its simulation time: with 1 s instead of 2 s, most measured numbers of the page
     change. The charts read only 60 of its 89 runs, but an analysis file that names only these runs hides the others
     from the user of the showcase, so its inputs stay (decided by the user on 2026-12-08).
-- [ ] 7. The measurement: the outlier list again from the next full maps, the time before and after for each entry
+- [x] 7. The measurement: the outlier list again from the next full maps, the time before and after for each entry
   in the ledger, the runner minutes of a group, and the longest splits of the fingerprint and chart tests.
+  Done on 2026-12-11. The scripts and the data are in `/var/tmp/claude-speed/step7/`, outside git.
+  - The maps: the newest full map of each kind, all with opp_repl 693d245 and on the runners of GitHub, as on
+    2026-12-03: fingerprint, protocol, module, unit, queueing and packet of 92433af446, chart and statistical of
+    9ad46731b0.
+  - The speed of the environment: the same runs with the same number of events take 1.9 to 3.1 times less time than
+    on 2026-12-03 (the median for each kind: chart 3.05, fingerprint 3.00, queueing 2.48, protocol 2.05, unit 2.01,
+    module 1.93, statistical 1.88). The main cause is the coverage build with `-O1` (#1608). Below, an old time in
+    the environment of today is the old time divided by the factor of its kind.
+  - All runs of the 8 maps take 205 instead of 393 min (−48 %): chart 84 instead of 176, statistical 47 instead of
+    89, fingerprint 34 instead of 85 (1137 instead of 1847 runs), protocol 23.7 instead of 24.4 (63 more runs),
+    module 12 instead of 14, unit 2.8 instead of 3.6.
+  - The 132 entries of 2026-12-03 take 76 instead of 238 min (−68 %): the first 40 configs of the ledger 50 instead
+    of 176, the other 92 configs 25 instead of 62, and the 17 opp test files of the ledger 1.9 instead of 8.0. The
+    ledger shows the time of each entry.
+  - The outlier list with the same thresholds (30 s and 10 times the median of the kind): 19 entries, which take 22
+    of the 205 min (11 %; 61 % on 2026-12-03). No entry is new. The longest run takes 88 s
+    (`vectorrecovery` [Wraparound], statistical). 14 of the 19 entries are showcases, and 13 of them have one chart,
+    one fingerprint and one statistical run.
+  - The groups of the merge queue in which all kinds ran, from the creation of the group to the end of its last
+    required job (the jobs of the map workflows and of the review are not counted):
+
+    | Groups | Number | Length | Runner minutes | Longest test job | Longest fingerprint job | Longest chart job |
+    |---|---|---|---|---|---|---|
+    | 2026-12-04 and 2026-12-05, all on the runners of GitHub | 14 | 18.1 to 28.0 min (median 23.2) | 216 to 261 (median 236) | 11.0 to 15.6 min | 8.9 to 15.6 min | 8.4 to 15.2 min |
+    | 2026-12-09 to 2026-12-11, #1629 to #1641 | 7 | 9.6 to 12.8 min (median 11.3) | 127 to 155 (median 139) | 7.1 to 9.3 min | 4.7 to 7.4 min | 5.1 to 9.3 min |
+
+    This plan is not the only cause: since 2026-12-07, a group also uses the runners of fw (MERGE_QUEUE_RUNNER=both,
+    3.26 of `plan/done/ci-turnaround.md`), and the coverage build uses `-O1`.
+  - The new limit of a group is not an outlier run. In 6 of the last 7 groups, the longest job is the unit tests or
+    split 0 of the module tests (7.1 to 9.1 min); in #1632 it is a chart split (9.3 min). In the group of #1635, the
+    unit tests took 4.5 min on ubuntu-latest, mostly for the build of the 162 test programs (6 s each, 4 at a time), and
+    then the same job made the build tables of the test map for 2.2 min. Split 0 of the module tests also makes these
+    tables, for 2 min, so it ends 2 min after the other two splits. The test jobs of the fingerprint, protocol, packet
+    and queueing tests make them too.
+  - Two map jobs of the groups (unit of #1639, fingerprint of #1640) failed, because apt on their runner of GitHub had
+    no source of the Ubuntu archive. 150 other map jobs on the runners of GitHub passed. Both groups landed.
+
+The plan closed on 2026-12-11, after step 7. Steps 2, 5 and 6 closed with the changes that landed: the fingerprint and
+chart jobs no longer set the length of a group, so their other entries stay as they are. The open points:
+
+- The 19 entries of the outlier list of step 7 (22 of the 205 min of the maps). A change of one of them needs the check
+  of its kind (3.1) and, for a chart, the approval of the figures.
+- The chart tests in batches of runs (opp_repl f785f91, `batch_size` 50 in `inet.opp`): prepared on the branch
+  `topic/chart-test-batches`, not pushed; it waits for omnetpp #1551, which resets the simulation time in the setup of
+  a run.
+- The result listener of OMNeT++ (step 5): omnetpp #1549 waits for a review.
+- The build tables of the test maps in the required test jobs (step 7) are not an outlier run, so a plan of their own
+  takes them.
 
 Each step is one pull request, and each changed config or test file is one commit. Nothing goes to GitHub without the
 OK of the user.
@@ -288,68 +357,71 @@ OK of the user.
 ## 5. The ledger
 
 The first 40 configs by their time over all kinds, and the opp test files with outlier runs. "Min" is the time of all
-runs of the entry in all kinds, also its runs that are not outliers. "Steps" names the steps of section 4 that apply.
-The other 92 configs (3.5 min or less each) wait for the measurement of step 7.
+runs of the entry in all kinds, also its runs that are not outliers. "Min 2026-12-11" gives the same time before and
+after the steps, both in the environment of 2026-12-11 (step 7): the old time divided by the speed factor of its kind,
+and the time in the new maps. An entry has the status [x] when it is no longer an outlier in the maps of 2026-12-11.
+"Steps" names the steps of section 4 that apply. The other 92 configs (3.5 min or less each) wait for the measurement of
+step 7.
 
-| Status | # | Entry | Min | Runs by kind | Slowest run | Limit | k events/s | Unique functions | Steps |
-|---|---|---|---|---|---|---|---|---|---|
-| [ ] | 1 | `showcases/ethernet/tenbaset1s/omnetpp.ini [PlcaLatency]` | 53.2 | chart:24, fingerprint:1, statistical:1 | 170 s (96×) | 2s | 43.8 | 0 | 2, 4, 6 |
-| [ ] | 2 | `examples/mrp/omnetpp.ini [LargeNetworkWithTraffic]` | 43.9 | fingerprint:16, statistical:1 | 283 s (115×) | 3s | 19.4 | 1 | 2, 4 |
-| [ ] | 3 | `showcases/wireless/fragmentation/parameterstudy.ini [TxPowerHCFfragblockack]` | 40.4 | chart:21, fingerprint:1, statistical:1 | 126 s (71×) | 10s | 6.8 | 0 | 2, 4, 6 |
-| [ ] | 4 | `showcases/wireless/fragmentation/parameterstudy.ini [TxPowerHCFfrag]` | 38.6 | chart:21, fingerprint:1, statistical:1 | 133 s (75×) | 10s | 9.3 | 0 | 2, 4, 6 |
-| [ ] | 5 | `showcases/ethernet/tenbaset1s/omnetpp.ini [CsmaCdLatency]` | 26.5 | chart:40, fingerprint:1, statistical:1 | 56 s (32×) | 2s | 34.5 | 0 | 2, 4, 6 |
-| [ ] | 6 | `showcases/wireless/fragmentation/parameterstudy.ini [TxPowerDCFfrag]` | 26.3 | chart:21, fingerprint:1, statistical:1 | 100 s (57×) | 10s | 10.4 | 0 | 2, 4, 6 |
-| [ ] | 7 | `showcases/wireless/fragmentation/parameterstudy.ini [OnlyPacketSizeHCFfragblockack]` | 20.5 | chart:10, fingerprint:1, statistical:1 | 117 s (66×) | 10s | 6.8 | 0 | 2, 4, 6 |
-| [ ] | 8 | `showcases/ethernet/tenbaset1s/omnetpp.ini [CsmaCdUtilization]` | 18.9 | chart:20, fingerprint:1, statistical:1 | 76 s (43×) | 2.1s | 29.9 | 0 | 2, 4, 6 |
-| [ ] | 9 | `showcases/wireless/fragmentation/parameterstudy.ini [ThresholdHCFfragblockack]` | 18.1 | chart:10, fingerprint:1, statistical:1 | 154 s (87×) | 10s | 6.5 | 0 | 2, 4, 6 |
-| [ ] | 10 | `showcases/wireless/coexistence/omnetpp.ini [WifiHosts]` | 15.5 | chart:8, fingerprint:8, statistical:1 | 65 s (27×) | 5s | 4.0 | 0 | 2, 4, 5, 6 |
-| [ ] | 11 | `showcases/wireless/coexistence/omnetpp.ini [Coexistence]` | 14.6 | chart:8, fingerprint:8, statistical:1 | 62 s (35×) | 5s | 4.1 | 0 | 2, 4, 5, 6 |
-| [ ] | 12 | `showcases/wireless/fragmentation/parameterstudy.ini [OnlyPacketSizeHCFfrag]` | 13.9 | chart:10, fingerprint:1, statistical:1 | 95 s (54×) | 10s | 9.6 | 0 | 2, 4, 6 |
-| [ ] | 13 | `showcases/wireless/fragmentation/parameterstudy.ini [ThresholdHCFfrag]` | 12.2 | chart:10, fingerprint:1, statistical:1 | 119 s (68×) | 10s | 9.2 | 0 | 2, 4, 6 |
-| [ ] | 14 | `showcases/ethernet/tenbaset1s/omnetpp.ini [Scale40Plca]` | 10.6 | chart:1, fingerprint:1, statistical:1 | 368 s (208×) | 2s | 49.4 | 0 | 2, 4, 6 |
-| [ ] | 15 | `showcases/measurement/flow/omnetpp.ini [Basic]` | 9.2 | chart:1, fingerprint:1, statistical:1 | 356 s (202×) | 5s | 4.2 | 0 | 2, 4, 5, 6 |
-| [ ] | 16 | `examples/mrp/omnetpp.ini [LargeNetwork]` | 8.9 | fingerprint:16, statistical:1 | 103 s (42×) | 3s | 18.0 | 0 | 2, 4 |
-| [ ] | 17 | `showcases/tsn/streamfiltering/statistical/omnetpp.ini [StreamFiltering]` | 8.1 | chart:1, fingerprint:1, statistical:1 | 232 s (132×) | 1s | 8.1 | 5 | 2, 4, 6 |
-| [ ] | 18 | `examples/ospfv2/fulltest/omnetpp.ini [General]` | 7.7 | fingerprint:1, statistical:1 | 391 s (167×) | 1000s | 46.5 | 1 | 2, 4 |
-| [ ] | 19 | `showcases/wireless/aggregation/omnetpp.ini [VoicePriorityAggregation]` | 7.5 | chart:1, fingerprint:1, statistical:1 | 274 s (155×) | 10s | 12.8 | 0 | 2, 4, 6 |
-| [ ] | 20 | `examples/mrp/omnetpp.ini [SmallNetworkMRAWithTraffic]` | 6.8 | fingerprint:16, statistical:1 | 44 s (18×) | 3s | 18.7 | 0 | 2, 4 |
-| [ ] | 21 | `examples/mrp/omnetpp.ini [SmallNetworkWithTraffic]` | 6.8 | fingerprint:16, statistical:1 | 42 s (17×) | 3s | 18.4 | 0 | 2, 4 |
-| [ ] | 22 | `showcases/tsn/streamfiltering/statistical/omnetpp.ini [NoStreamFiltering]` | 6.7 | chart:1, fingerprint:1, statistical:1 | 198 s (112×) | 1s | 9.9 | 0 | 2, 4, 6 |
-| [ ] | 23 | `showcases/measurement/flow/omnetpp.ini [AnyLocation]` | 6.6 | chart:1, fingerprint:1, statistical:1 | 259 s (147×) | 5s | 6.0 | 0 | 2, 4, 5, 6 |
-| [ ] | 24 | `showcases/wireless/ratecontrol/omnetpp.ini [AarfRateControl]` | 6.0 | chart:1, fingerprint:1, statistical:1 | 178 s (101×) | 25s | 13.9 | 0 | 2, 4, 6 |
-| [ ] | 25 | `showcases/wireless/fragmentation/parameterstudy.ini [OnlyPacketSizeDCFfrag]` | 5.9 | chart:10, fingerprint:1, statistical:1 | 38 s (21×) | 10s | 11.6 | 0 | 2, 4, 6 |
-| [ ] | 26 | `showcases/tsn/framereplication/vectorrecovery/omnetpp.ini [Wraparound]` | 5.5 | statistical:1 | 329 s (141×) | 7s | 11.4 | 0 | 4 |
-| [ ] | 27 | `showcases/tsn/trafficshaping/asynchronousshaper/omnetpp.ini [General]` | 5.3 | chart:1, fingerprint:1, statistical:1 | 188 s (107×) | 10s | 8.2 | 0 | 2, 4, 6 |
-| [ ] | 28 | `examples/inet/hierarchical/omnetpp.ini [Hosts1280]` | 5.1 | fingerprint:1, statistical:1 | 188 s (77×) | 1s | 1.5 | 0 | 2, 4, 5 |
-| [ ] | 29 | `showcases/wireless/fragmentation/parameterstudy.ini [ThresholdDCFfrag]` | 5.1 | chart:10, fingerprint:1, statistical:1 | 61 s (34×) | 10s | 10.9 | 0 | 2, 4, 6 |
-| [ ] | 30 | `showcases/tsn/trafficshaping/cbsandats/omnetpp.ini [General]` | 5.0 | chart:1, fingerprint:1, statistical:1 | 187 s (106×) | 10s | 8.4 | 0 | 2, 4, 6 |
-| [ ] | 31 | `showcases/wireless/aggregation/omnetpp.ini [Aggregation]` | 4.9 | chart:1, fingerprint:1, statistical:1 | 178 s (101×) | 10s | 12.0 | 0 | 2, 4, 6 |
-| [ ] | 32 | `showcases/tsn/trafficshaping/cbsandtas/omnetpp.ini [General]` | 4.6 | chart:1, fingerprint:1, statistical:1 | 169 s (95×) | 10s | 8.5 | 0 | 2, 4, 6 |
-| [ ] | 33 | `showcases/wireless/throughput/omnetpp.ini [General]` | 4.6 | chart:24, fingerprint:1, statistical:1 | 36 s (20×) | 1s | 14.1 | 4 | 2, 4, 6 |
-| [ ] | 34 | `showcases/tsn/trafficshaping/creditbasedshaper/omnetpp.ini [General]` | 4.4 | chart:1, fingerprint:1, statistical:1 | 164 s (93×) | 10s | 8.9 | 0 | 2, 4, 6 |
-| [ ] | 35 | `showcases/wireless/ratecontrol/omnetpp.ini [NoRateControl]` | 4.4 | chart:1, fingerprint:1, statistical:1 | 120 s (68×) | 25s | 14.8 | 0 | 2, 4, 6 |
-| [ ] | 36 | `examples/adhoc/qos/omnetpp.ini [MacQos]` | 4.2 | fingerprint:2, statistical:1 | 139 s (57×) | 10s | 11.6 | 0 | 2, 4 |
-| [ ] | 37 | `examples/mpls/net37/omnetpp.ini [General]` | 3.7 | fingerprint:1, statistical:1 | 187 s (80×) | 500s | 38.4 | 2 | 2, 4 |
-| [ ] | 38 | `examples/inet/tcpthroughput/omnetpp.ini [Experiment]` | 3.7 | fingerprint:1, statistical:1 | 162 s (66×) | 240s | 12.3 | 0 | 2, 4 |
-| [ ] | 39 | `showcases/wireless/fragmentation/parameterstudy.ini [OnlyPacketSizeDCFnofrag]` | 3.5 | chart:10, fingerprint:1, statistical:1 | 34 s (19×) | 10s | 12.4 | 0 | 2, 4, 6 |
-| [ ] | 40 | `showcases/ethernet/tenbaset1s/omnetpp.ini [PlcaUtilization]` | 3.5 | chart:2, fingerprint:1, statistical:1 | 116 s (66×) | 2.1s | 33.3 | 0 | 2, 4, 6 |
-| [ ] | 41 | `tests/unit/ConvolutionalCoder_1.test` | 3.5 | unit:1 | 209 s (191×) | - | 0.0 | 2 | 5 |
-| [ ] | 42 | `tests/protocol/wifi/11ac/Ac_Ampdu.test` | 1.3 | protocol:1 | 76 s (57×) | - | 2.1 | 0 | 5 |
-| [ ] | 43 | `tests/module/Lan80211MobilityIndependence_1.test` | 1.1 | module:1 | 67 s (46×) | - | - | 0 | 5 |
-| [x] | 44 | `tests/protocol/tcp/parameter/congestion/TcpCubicHystartDelayMinLinux.test` | 1.0 | protocol:1 | 60 s (45×) | - | 2.2 | 0 | 3 |
-| [x] | 45 | `tests/protocol/tcp/parameter/congestion/TcpCubicHystartDetectNone.test` | 0.9 | protocol:1 | 51 s (39×) | - | 3.2 | 0 | 3 |
-| [x] | 46 | `tests/protocol/tcp/parameter/congestion/TcpCubicHystartDetectDelay.test` | 0.9 | protocol:1 | 52 s (39×) | - | 3.2 | 0 | 3 |
-| [x] | 47 | `tests/protocol/tcp/parameter/congestion/TcpCubicHystartDetectTrain.test` | 0.9 | protocol:1 | 52 s (39×) | - | 3.2 | 0 | 3 |
-| [x] | 48 | `tests/module/DHCP_2.test` | 0.9 | module:1 | 54 s (38×) | - | 0.0 | 0 | 3 |
-| [x] | 49 | `tests/protocol/tcp/parameter/congestion/TcpCubicHystartDetectBoth.test` | 0.8 | protocol:1 | 50 s (38×) | - | 3.3 | 0 | 3 |
-| [ ] | 50 | `tests/protocol/wifi/11n/N_Ampdu.test` | 0.8 | protocol:1 | 48 s (36×) | - | 3.1 | 0 | 5 |
-| [x] | 51 | `tests/protocol/tcp/parameter/keepalive/TcpKeepAliveEnabledOnBusy.test` | 0.7 | protocol:1 | 45 s (34×) | - | 2.0 | 0 | 3 |
-| [x] | 52 | `tests/protocol/tcp/parameter/congestion/TcpCubicHystartDelayMinOther.test` | 0.6 | protocol:1 | 36 s (27×) | - | 3.2 | 0 | 3 |
-| [ ] | 53 | `tests/module/Polyhedron_5.test` | 0.6 | module:1 | 33 s (23×) | - | - | 0 | 5 |
-| [ ] | 54 | `tests/module/ospf_backbone_and_2_stub.test` | 0.6 | module:1 | 36 s (25×) | - | 5.0 | 0 | 5 |
-| [ ] | 55 | `tests/module/ospf_backbone_and_2_areas.test` | 0.6 | module:1 | 35 s (24×) | - | 5.1 | 0 | 5 |
-| [x] | 56 | `tests/protocol/tcp/rfc/Rfc5681SsthreshRecordedAtHystartExit.test` | 0.5 | protocol:1 | 31 s (24×) | - | 3.3 | 0 | 3 |
-| [ ] | 57 | `tests/protocol/wifi/11ac/Ac_MultiTidBa.test` | 0.5 | protocol:1 | 31 s (24×) | - | 2.1 | 0 | 5 |
+| Status | # | Entry | Min | Min 2026-12-11 | Runs by kind | Slowest run | Limit | k events/s | Unique functions | Steps |
+|---|---|---|---|---|---|---|---|---|---|---|
+| [x] | 1 | `showcases/ethernet/tenbaset1s/omnetpp.ini [PlcaLatency]` | 53.2 | 17.6 → 6.6 | chart:24, fingerprint:1, statistical:1 | 170 s (96×) | 2s | 43.8 | 0 | 2, 4, 6 |
+| [ ] | 2 | `examples/mrp/omnetpp.ini [LargeNetworkWithTraffic]` | 43.9 | 14.9 → 0.9 | fingerprint:16, statistical:1 | 283 s (115×) | 3s | 19.4 | 1 | 2, 4 |
+| [x] | 3 | `showcases/wireless/fragmentation/parameterstudy.ini [TxPowerHCFfragblockack]` | 40.4 | 13.3 → 1.9 | chart:21, fingerprint:1, statistical:1 | 126 s (71×) | 10s | 6.8 | 0 | 2, 4, 6 |
+| [x] | 4 | `showcases/wireless/fragmentation/parameterstudy.ini [TxPowerHCFfrag]` | 38.6 | 12.7 → 1.6 | chart:21, fingerprint:1, statistical:1 | 133 s (75×) | 10s | 9.3 | 0 | 2, 4, 6 |
+| [x] | 5 | `showcases/ethernet/tenbaset1s/omnetpp.ini [CsmaCdLatency]` | 26.5 | 8.7 → 3.0 | chart:40, fingerprint:1, statistical:1 | 56 s (32×) | 2s | 34.5 | 0 | 2, 4, 6 |
+| [x] | 6 | `showcases/wireless/fragmentation/parameterstudy.ini [TxPowerDCFfrag]` | 26.3 | 8.6 → 1.0 | chart:21, fingerprint:1, statistical:1 | 100 s (57×) | 10s | 10.4 | 0 | 2, 4, 6 |
+| [x] | 7 | `showcases/wireless/fragmentation/parameterstudy.ini [OnlyPacketSizeHCFfragblockack]` | 20.5 | 6.9 → 1.2 | chart:10, fingerprint:1, statistical:1 | 117 s (66×) | 10s | 6.8 | 0 | 2, 4, 6 |
+| [x] | 8 | `showcases/ethernet/tenbaset1s/omnetpp.ini [CsmaCdUtilization]` | 18.9 | 6.2 → 4.3 | chart:20, fingerprint:1, statistical:1 | 76 s (43×) | 2.1s | 29.9 | 0 | 2, 4, 6 |
+| [x] | 9 | `showcases/wireless/fragmentation/parameterstudy.ini [ThresholdHCFfragblockack]` | 18.1 | 6.3 → 1.2 | chart:10, fingerprint:1, statistical:1 | 154 s (87×) | 10s | 6.5 | 0 | 2, 4, 6 |
+| [x] | 10 | `showcases/wireless/coexistence/omnetpp.ini [WifiHosts]` | 15.5 | 5.2 → 1.3 | chart:8, fingerprint:8, statistical:1 | 65 s (27×) | 5s | 4.0 | 0 | 2, 4, 5, 6 |
+| [x] | 11 | `showcases/wireless/coexistence/omnetpp.ini [Coexistence]` | 14.6 | 4.9 → 1.3 | chart:8, fingerprint:8, statistical:1 | 62 s (35×) | 5s | 4.1 | 0 | 2, 4, 5, 6 |
+| [x] | 12 | `showcases/wireless/fragmentation/parameterstudy.ini [OnlyPacketSizeHCFfrag]` | 13.9 | 4.7 → 0.8 | chart:10, fingerprint:1, statistical:1 | 95 s (54×) | 10s | 9.6 | 0 | 2, 4, 6 |
+| [x] | 13 | `showcases/wireless/fragmentation/parameterstudy.ini [ThresholdHCFfrag]` | 12.2 | 4.2 → 0.7 | chart:10, fingerprint:1, statistical:1 | 119 s (68×) | 10s | 9.2 | 0 | 2, 4, 6 |
+| [ ] | 14 | `showcases/ethernet/tenbaset1s/omnetpp.ini [Scale40Plca]` | 10.6 | 4.0 → 1.5 | chart:1, fingerprint:1, statistical:1 | 368 s (208×) | 2s | 49.4 | 0 | 2, 4, 6 |
+| [ ] | 15 | `showcases/measurement/flow/omnetpp.ini [Basic]` | 9.2 | 3.6 → 1.4 | chart:1, fingerprint:1, statistical:1 | 356 s (202×) | 5s | 4.2 | 0 | 2, 4, 5, 6 |
+| [x] | 16 | `examples/mrp/omnetpp.ini [LargeNetwork]` | 8.9 | 3.0 → 0.3 | fingerprint:16, statistical:1 | 103 s (42×) | 3s | 18.0 | 0 | 2, 4 |
+| [ ] | 17 | `showcases/tsn/streamfiltering/statistical/omnetpp.ini [StreamFiltering]` | 8.1 | 3.1 → 1.8 | chart:1, fingerprint:1, statistical:1 | 232 s (132×) | 1s | 8.1 | 5 | 2, 4, 6 |
+| [ ] | 18 | `examples/ospfv2/fulltest/omnetpp.ini [General]` | 7.7 | 3.9 → 0.7 | fingerprint:1, statistical:1 | 391 s (167×) | 1000s | 46.5 | 1 | 2, 4 |
+| [ ] | 19 | `showcases/wireless/aggregation/omnetpp.ini [VoicePriorityAggregation]` | 7.5 | 3.0 → 1.0 | chart:1, fingerprint:1, statistical:1 | 274 s (155×) | 10s | 12.8 | 0 | 2, 4, 6 |
+| [x] | 20 | `examples/mrp/omnetpp.ini [SmallNetworkMRAWithTraffic]` | 6.8 | 2.3 → 0.2 | fingerprint:16, statistical:1 | 44 s (18×) | 3s | 18.7 | 0 | 2, 4 |
+| [x] | 21 | `examples/mrp/omnetpp.ini [SmallNetworkWithTraffic]` | 6.8 | 2.3 → 0.2 | fingerprint:16, statistical:1 | 42 s (17×) | 3s | 18.4 | 0 | 2, 4 |
+| [ ] | 22 | `showcases/tsn/streamfiltering/statistical/omnetpp.ini [NoStreamFiltering]` | 6.7 | 2.5 → 1.4 | chart:1, fingerprint:1, statistical:1 | 198 s (112×) | 1s | 9.9 | 0 | 2, 4, 6 |
+| [ ] | 23 | `showcases/measurement/flow/omnetpp.ini [AnyLocation]` | 6.6 | 2.6 → 1.0 | chart:1, fingerprint:1, statistical:1 | 259 s (147×) | 5s | 6.0 | 0 | 2, 4, 5, 6 |
+| [ ] | 24 | `showcases/wireless/ratecontrol/omnetpp.ini [AarfRateControl]` | 6.0 | 2.4 → 1.1 | chart:1, fingerprint:1, statistical:1 | 178 s (101×) | 25s | 13.9 | 0 | 2, 4, 6 |
+| [x] | 25 | `showcases/wireless/fragmentation/parameterstudy.ini [OnlyPacketSizeDCFfrag]` | 5.9 | 2.0 → 0.4 | chart:10, fingerprint:1, statistical:1 | 38 s (21×) | 10s | 11.6 | 0 | 2, 4, 6 |
+| [ ] | 26 | `showcases/tsn/framereplication/vectorrecovery/omnetpp.ini [Wraparound]` | 5.5 | 2.9 → 1.5 | statistical:1 | 329 s (141×) | 7s | 11.4 | 0 | 4 |
+| [ ] | 27 | `showcases/tsn/trafficshaping/asynchronousshaper/omnetpp.ini [General]` | 5.3 | 2.1 → 1.7 | chart:1, fingerprint:1, statistical:1 | 188 s (107×) | 10s | 8.2 | 0 | 2, 4, 6 |
+| [ ] | 28 | `examples/inet/hierarchical/omnetpp.ini [Hosts1280]` | 5.1 | 2.1 → 1.3 | fingerprint:1, statistical:1 | 188 s (77×) | 1s | 1.5 | 0 | 2, 4, 5 |
+| [x] | 29 | `showcases/wireless/fragmentation/parameterstudy.ini [ThresholdDCFfrag]` | 5.1 | 1.8 → 0.4 | chart:10, fingerprint:1, statistical:1 | 61 s (34×) | 10s | 10.9 | 0 | 2, 4, 6 |
+| [ ] | 30 | `showcases/tsn/trafficshaping/cbsandats/omnetpp.ini [General]` | 5.0 | 2.0 → 1.2 | chart:1, fingerprint:1, statistical:1 | 187 s (106×) | 10s | 8.4 | 0 | 2, 4, 6 |
+| [ ] | 31 | `showcases/wireless/aggregation/omnetpp.ini [Aggregation]` | 4.9 | 2.0 → 0.7 | chart:1, fingerprint:1, statistical:1 | 178 s (101×) | 10s | 12.0 | 0 | 2, 4, 6 |
+| [ ] | 32 | `showcases/tsn/trafficshaping/cbsandtas/omnetpp.ini [General]` | 4.6 | 1.8 → 1.5 | chart:1, fingerprint:1, statistical:1 | 169 s (95×) | 10s | 8.5 | 0 | 2, 4, 6 |
+| [x] | 33 | `showcases/wireless/throughput/omnetpp.ini [General]` | 4.6 | 1.5 → 0.9 | chart:24, fingerprint:1, statistical:1 | 36 s (20×) | 1s | 14.1 | 4 | 2, 4, 6 |
+| [ ] | 34 | `showcases/tsn/trafficshaping/creditbasedshaper/omnetpp.ini [General]` | 4.4 | 1.8 → 1.0 | chart:1, fingerprint:1, statistical:1 | 164 s (93×) | 10s | 8.9 | 0 | 2, 4, 6 |
+| [x] | 35 | `showcases/wireless/ratecontrol/omnetpp.ini [NoRateControl]` | 4.4 | 1.7 → 0.7 | chart:1, fingerprint:1, statistical:1 | 120 s (68×) | 25s | 14.8 | 0 | 2, 4, 6 |
+| [x] | 36 | `examples/adhoc/qos/omnetpp.ini [MacQos]` | 4.2 | 1.5 → 0.4 | fingerprint:2, statistical:1 | 139 s (57×) | 10s | 11.6 | 0 | 2, 4 |
+| [ ] | 37 | `examples/mpls/net37/omnetpp.ini [General]` | 3.7 | 1.8 → 0.8 | fingerprint:1, statistical:1 | 187 s (80×) | 500s | 38.4 | 2 | 2, 4 |
+| [x] | 38 | `examples/inet/tcpthroughput/omnetpp.ini [Experiment]` | 3.7 | 1.5 → 0.4 | fingerprint:1, statistical:1 | 162 s (66×) | 240s | 12.3 | 0 | 2, 4 |
+| [x] | 39 | `showcases/wireless/fragmentation/parameterstudy.ini [OnlyPacketSizeDCFnofrag]` | 3.5 | 1.2 → 0.3 | chart:10, fingerprint:1, statistical:1 | 34 s (19×) | 10s | 12.4 | 0 | 2, 4, 6 |
+| [x] | 40 | `showcases/ethernet/tenbaset1s/omnetpp.ini [PlcaUtilization]` | 3.5 | 1.2 → 0.7 | chart:2, fingerprint:1, statistical:1 | 116 s (66×) | 2.1s | 33.3 | 0 | 2, 4, 6 |
+| [ ] | 41 | `tests/unit/ConvolutionalCoder_1.test` | 3.5 | 1.7 → 0.8 | unit:1 | 209 s (191×) | - | 0.0 | 2 | 5 |
+| [x] | 42 | `tests/protocol/wifi/11ac/Ac_Ampdu.test` | 1.3 | 0.6 → 0.1 | protocol:1 | 76 s (57×) | - | 2.1 | 0 | 5 |
+| [x] | 43 | `tests/module/Lan80211MobilityIndependence_1.test` | 1.1 | 0.6 → 0.3 | module:1 | 67 s (46×) | - | - | 0 | 5 |
+| [x] | 44 | `tests/protocol/tcp/parameter/congestion/TcpCubicHystartDelayMinLinux.test` | 1.0 | 0.5 → 0.0 | protocol:1 | 60 s (45×) | - | 2.2 | 0 | 3 |
+| [x] | 45 | `tests/protocol/tcp/parameter/congestion/TcpCubicHystartDetectNone.test` | 0.9 | 0.4 → 0.0 | protocol:1 | 51 s (39×) | - | 3.2 | 0 | 3 |
+| [x] | 46 | `tests/protocol/tcp/parameter/congestion/TcpCubicHystartDetectDelay.test` | 0.9 | 0.4 → 0.0 | protocol:1 | 52 s (39×) | - | 3.2 | 0 | 3 |
+| [x] | 47 | `tests/protocol/tcp/parameter/congestion/TcpCubicHystartDetectTrain.test` | 0.9 | 0.4 → 0.0 | protocol:1 | 52 s (39×) | - | 3.2 | 0 | 3 |
+| [x] | 48 | `tests/module/DHCP_2.test` | 0.9 | 0.5 → 0.0 | module:1 | 54 s (38×) | - | 0.0 | 0 | 3 |
+| [x] | 49 | `tests/protocol/tcp/parameter/congestion/TcpCubicHystartDetectBoth.test` | 0.8 | 0.4 → 0.0 | protocol:1 | 50 s (38×) | - | 3.3 | 0 | 3 |
+| [x] | 50 | `tests/protocol/wifi/11n/N_Ampdu.test` | 0.8 | 0.4 → 0.1 | protocol:1 | 48 s (36×) | - | 3.1 | 0 | 5 |
+| [x] | 51 | `tests/protocol/tcp/parameter/keepalive/TcpKeepAliveEnabledOnBusy.test` | 0.7 | 0.4 → 0.0 | protocol:1 | 45 s (34×) | - | 2.0 | 0 | 3 |
+| [x] | 52 | `tests/protocol/tcp/parameter/congestion/TcpCubicHystartDelayMinOther.test` | 0.6 | 0.3 → 0.1 | protocol:1 | 36 s (27×) | - | 3.2 | 0 | 3 |
+| [x] | 53 | `tests/module/Polyhedron_5.test` | 0.6 | 0.3 → 0.0 | module:1 | 33 s (23×) | - | - | 0 | 5 |
+| [x] | 54 | `tests/module/ospf_backbone_and_2_stub.test` | 0.6 | 0.3 → 0.1 | module:1 | 36 s (25×) | - | 5.0 | 0 | 5 |
+| [x] | 55 | `tests/module/ospf_backbone_and_2_areas.test` | 0.6 | 0.3 → 0.2 | module:1 | 35 s (24×) | - | 5.1 | 0 | 5 |
+| [x] | 56 | `tests/protocol/tcp/rfc/Rfc5681SsthreshRecordedAtHystartExit.test` | 0.5 | 0.3 → 0.0 | protocol:1 | 31 s (24×) | - | 3.3 | 0 | 3 |
+| [x] | 57 | `tests/protocol/wifi/11ac/Ac_MultiTidBa.test` | 0.5 | 0.3 → 0.1 | protocol:1 | 31 s (24×) | - | 2.1 | 0 | 5 |
 
 ## 6. Commits
 
@@ -413,3 +485,16 @@ test commits is `Change: tests | behavior.change | - | test-run-outliers`.
   Files: `tests/protocol/tcp/parameter/ini/_base.ini`.
 - **TRO-3-3** `tests: change: the regex check of DHCP_2 does not backtrack`. Files: `tests/module/DHCP_2.test`.
 - Check of each commit: the check of an opp test in 3.1, with the evidence of step 3 in the body.
+
+### Step 7 and the end of the plan
+
+None of these commits changes a test, a model or a baseline.
+
+- **TRO-7-1** `plan: change: the measurement of step 7 of the shorter outlier runs`. Files:
+  `plan/pending/test-run-outliers.md`.
+- **TRO-END-1** `plan: change: steps 2, 5 and 6 close, and the open points of the plan`. Files:
+  `plan/pending/test-run-outliers.md`.
+- **TRO-END-2** `plan: location: move the plan of the shorter outlier runs to done`. Files:
+  `plan/pending/test-run-outliers.md` to `plan/done/test-run-outliers.md`.
+- **TRO-END-3** `plan: change: the links name the plan of the shorter outlier runs in plan/done`. Files:
+  `plan/done/ci-turnaround.md`.

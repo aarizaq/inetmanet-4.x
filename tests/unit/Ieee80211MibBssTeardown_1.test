@@ -81,6 +81,28 @@ auto checkLocal = [&]() {
     ASSERT(mib->localHtCapabilities == capabilities);
     ASSERT(mib->getHtOperation() == operation);
 };
+auto checkDirection = [](const Ieee80211HtDirectionalCapabilities& actual, const Ieee80211HtDirectionalCapabilities& expected) {
+    ASSERT(actual.valid == expected.valid);
+    ASSERT(actual.supportedChannelWidths == expected.supportedChannelWidths);
+    ASSERT(actual.mcsNss.maxMcsPerNss == expected.mcsNss.maxMcsPerNss);
+    ASSERT(actual.supportedMcs == expected.supportedMcs);
+    ASSERT(actual.receiverLdpc == expected.receiverLdpc);
+    ASSERT(actual.receiverShortGi20 == expected.receiverShortGi20);
+    ASSERT(actual.receiverShortGi40 == expected.receiverShortGi40);
+    ASSERT(actual.receiverMaxAmpduLengthExponent == expected.receiverMaxAmpduLengthExponent);
+};
+auto checkPeerHt = [&](const MacAddress& address, const Ieee80211Mib::PeerHtState& expected) {
+    const auto *actual = mib->findPeerHtState(address);
+    ASSERT(actual != nullptr);
+    ASSERT(actual->valid == expected.valid);
+    ASSERT(actual->advertisedCapabilities == expected.advertisedCapabilities);
+    ASSERT(actual->negotiatedCapabilities.localAdvertisement == expected.negotiatedCapabilities.localAdvertisement);
+    ASSERT(actual->negotiatedCapabilities.peerAdvertisement == expected.negotiatedCapabilities.peerAdvertisement);
+    ASSERT(actual->negotiatedCapabilities.operation == expected.negotiatedCapabilities.operation);
+    checkDirection(actual->negotiatedCapabilities.localTxPeerRx, expected.negotiatedCapabilities.localTxPeerRx);
+    checkDirection(actual->negotiatedCapabilities.localRxPeerTx, expected.negotiatedCapabilities.localRxPeerTx);
+    ASSERT(actual->generation == expected.generation);
+};
 
 for (bool bulk : {false, true}) {
     for (bool hasBss : {false, true}) {
@@ -94,8 +116,9 @@ for (bool bulk : {false, true}) {
                 if (hasRates)
                     mib->installBssAndPeerRateSets(mib->getBssRateSet(), first, rates);
                 mib->setPeerHtCapabilities(other, capabilities, operation);
+                const auto expectedOtherHt = *mib->findPeerHtState(other);
                 mib->installBssAndPeerRateSets(mib->getBssRateSet(), other, rates);
-                observer.check = [&]() {
+                auto checkClearedState = [&]() {
                     ASSERT(mib->findPeerHtState(first) == nullptr);
                     ASSERT(mib->findPeerRateSet(first) == nullptr);
                     ASSERT(mib->getBssRateSet() == Ieee80211RateSetState());
@@ -104,17 +127,21 @@ for (bool bulk : {false, true}) {
                         ASSERT(mib->findPeerRateSet(other) == nullptr);
                     }
                     else {
-                        ASSERT(mib->findPeerHtState(other) != nullptr);
+                        checkPeerHt(other, expectedOtherHt);
+                        ASSERT(mib->findPeerRateSet(other) != nullptr);
                         ASSERT(*mib->findPeerRateSet(other) == rates);
                     }
                     checkLocal();
                 };
+                observer.check = checkClearedState;
                 int before = observer.notifications;
                 clear(bulk);
                 ASSERT(observer.notifications == before + (bulk || hasBss || hasHt || hasRates ? 1 : 0));
+                checkClearedState();
                 int after = observer.notifications;
                 clear(bulk);
                 ASSERT(observer.notifications == after);
+                checkClearedState();
                 observer.check = nullptr;
             }
         }
@@ -126,6 +153,7 @@ for (bool bulk : {false, true}) {
     mib->setPeerHtCapabilities(first, capabilities, operation);
     mib->installBssAndPeerRateSets(rates, first, rates);
     bool replaced = false;
+    Ieee80211Mib::PeerHtState expectedReplacementHt;
     observer.check = [&]() {
         if (replaced)
             return;
@@ -134,12 +162,16 @@ for (bool bulk : {false, true}) {
         ASSERT(mib->getBssRateSet() == Ieee80211RateSetState());
         checkLocal();
         replaced = true;
-        mib->setPeerHtCapabilities(first, capabilities, operation);
+        auto replacementCapabilities = capabilities;
+        replacementCapabilities.shortGi20 = !replacementCapabilities.shortGi20;
+        mib->setPeerHtCapabilities(first, replacementCapabilities, operation);
+        expectedReplacementHt = *mib->findPeerHtState(first);
+        ASSERT(expectedReplacementHt.advertisedCapabilities == replacementCapabilities);
         mib->installBssAndPeerRateSets(rates, first, rates);
     };
     clear(bulk);
     ASSERT(replaced);
-    ASSERT(mib->findPeerHtState(first) != nullptr);
+    checkPeerHt(first, expectedReplacementHt);
     ASSERT(*mib->findPeerRateSet(first) == rates);
     ASSERT(mib->getBssRateSet() == rates);
     observer.check = nullptr;
@@ -147,8 +179,8 @@ for (bool bulk : {false, true}) {
 
 observer.check = nullptr;
 mib->bssAccessPointData.stations[first] = Ieee80211Mib::ASSOCIATED;
-mib->allocateAssociationId(first);
-mib->reserveAssociationId(other);
+ASSERT(mib->allocateAssociationId(first) == 1);
+ASSERT(mib->reserveAssociationId(other) == 2);
 mib->installBssAndPeerState(rates, first, rates, &capabilities, operation);
 observer.check = [&]() {
     ASSERT(mib->bssAccessPointData.stations.empty());
@@ -157,13 +189,16 @@ observer.check = [&]() {
     ASSERT(mib->findPeerRateSet(first) == nullptr);
     ASSERT(mib->getBssRateSet() == Ieee80211RateSetState());
     checkLocal();
+    // The former reservation owner must get the lowest free ID at notification time.
+    ASSERT(mib->reserveAssociationId(other) == 1);
+    mib->cancelAssociationIdReservation(other);
 };
 int before = observer.notifications;
 mib->clearAccessPointState();
 ASSERT(observer.notifications == before + 1);
 mib->clearAccessPointState();
 ASSERT(observer.notifications == before + 1);
-ASSERT(mib->reserveAssociationId(first) == 1); // Reservations also clear.
+ASSERT(mib->reserveAssociationId(other) == 1);
 observer.check = nullptr;
 
 mib->unsubscribe(Ieee80211Mib::rateStateChangedSignal, &observer);

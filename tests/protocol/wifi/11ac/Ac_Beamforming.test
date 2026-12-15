@@ -1,7 +1,7 @@
-%# expected-result: FAIL
 %description:
-Observe an NDP Announcement control frame (subtype 5, INET type 0x15).
-This is a necessary sounding-frame probe, not proof of beamforming gain or feedback.
+Track the missing VHT sounding stimulus after the baseline uplink is active.
+A VHT NDP Announcement is required only in an initiated sounding exchange.
+This fixture cannot request such an exchange or negotiate beamforming support.
 
 %file: Ac_Beamforming.cc
 
@@ -14,8 +14,11 @@ Define_ProtocolTest(wifi_11ac_beamforming)
 {
     return ProtocolTest("wifi_11ac_beamforming")
         .once(on("sta1.wlan[0].mac").signal("packetSentToLower")
-                  .filterPacket("ieee80211mac.type == 21")
-                  .describe("a VHT NDP Announcement action frame from sta1").within(2.5));
+                  .filterPacket("ieee80211mac.type == 40 && udp.destPort == 5000")
+                  .assertEvent([](const MatchContext&) -> bool {
+                      throw cRuntimeError("TESTABILITY GAP: No trigger for a negotiated VHT sounding exchange");
+                  })
+                  .describe("the associated station sends uplink traffic before the sounding probe").within(2.5));
 }
 
 } // namespace protocoltest
@@ -28,5 +31,4 @@ Define_ProtocolTest(wifi_11ac_beamforming)
 include ../../ini/_ac.ini
 include ../../ini/_base.ini
 
-%contains: stdout
-PROTOCOLTEST wifi_11ac_beamforming: PASS
+%postrun-command: python3 ../../check_feature_probe.py wifi_11ac_beamforming "assertion failed for step 0" "TESTABILITY GAP: No trigger for a negotiated VHT sounding exchange"

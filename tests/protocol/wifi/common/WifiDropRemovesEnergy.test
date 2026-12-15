@@ -1,35 +1,76 @@
 %description:
 A dropped frame also leaves no energy at its receiver. The radio medium sends a copy of the first DATA frame of sta1 50 us after the original, so that the copy overlaps the original on the air, and drops the copy for the AP. If the energy of the copy stayed at the AP, it would interfere with the original, and the AP would receive the original with a bit error. So the AP must receive the original without an error and acknowledge it. Without the drop rule, the AP discards the original, and the test fails.
+Run the same overlapping copy without the drop rule as a positive interference control.
+
+%extraargs: -r 0..1
 
 %file: WifiDropRemovesEnergy.cc
-#include "WifiTestSupport.h"
+#include "WifiBasicOpeningTestSupport.h"
+#include "inet/physicallayer/wireless/common/contract/packetlevel/SignalTag_m.h"
 
 namespace inet {
 namespace protocoltest {
 using namespace ieee80211;
 
-Define_ProtocolTest(wifi_drop_removes_energy)
+static ProtocolTest overlappingCopy(const char *name, bool dropCopy)
 {
-    return ProtocolTest("wifi_drop_removes_energy")
-        .intercept(tap("radioMedium").from("sta1").filterPacket("ieee80211mac.type == 32").nth(1).duplicate(0.00005)
-                     .describe("the first DATA frame of sta1, and a copy 50 us later that overlaps it"))
-        .intercept(tap("radioMedium").copiesOnly().to("ap").drop()
-                     .describe("the copy, for the AP"))
-        .once(on("sta1.wlan[0].mac").signal("packetSentToLower").filterPacket("ieee80211mac.type == 32")
-                  .describe("sta1 sends the DATA frame").within(2))
-        .meanwhile(never(on("ap.wlan[0].mac").signal("packetDropped")
-                             .describe("the MAC of the AP discards a frame").within(0.001)))
-        .once(on("ap.wlan[0].mac").signal("packetReceivedFromLower").filterPacket("ieee80211mac.type == 32")
-                  .describe("the AP receives the DATA frame").within(0.001))
-        .once(on("ap.wlan[0].mac").signal("packetSentToLower").filterPacket("ieee80211mac.type == 29")
-                  .describe("the AP acknowledges the DATA frame").within(0.0001));
+    constexpr double copyDelay = 0.00005;
+    auto originalData = [](const MatchContext& c) {
+        return c.event.treeId == c.get("dataTree").intValue();
+    };
+    auto test = ProtocolTest(name)
+        .intercept(tap("radioMedium").from("sta1").filterPacket("ieee80211mac.type == 32").nth(1).duplicate(copyDelay)
+                     .describe("the first DATA frame of sta1, and a copy 50 us later that overlaps it"));
+    auto apTx = observeOpeningApTransmissions(test);
+    if (dropCopy)
+        test.intercept(tap("radioMedium").from("sta1").copiesOnly().to("ap").drop()
+                     .describe("the copy, for the AP"));
+    test.once(on("sta1.wlan[0].mac").signal("packetSentToLower").filterPacket("ieee80211mac.type == 32")
+                  .assertPacket("ieee80211mac.retry == false")
+                  .capture("dataTree", [](const PacketEvent& e) { return cValue(static_cast<intval_t>(e.treeId)); })
+                  .capture("originalStart", [](const PacketEvent& e) { return cValue(e.time.dbl()); })
+                  .capture("originator", [](const PacketEvent& e) {
+                      auto header = e.packet->peekAtFront<Ieee80211DataHeader>();
+                      return cValue(static_cast<intval_t>(header->getTransmitterAddress().getInt()));
+                  })
+                  .describe("sta1 sends the original DATA frame").within(2));
+    if (!dropCopy)
+        return test.once(on("ap.wlan[0].mac.rx").signal("packetDropped").filterPacket("ieee80211mac.type == 32")
+            .filterEvent(originalData)
+            .assertEvent([](const MatchContext& c) {
+                auto timing = c.event.packet->findTag<SignalTimeInd>();
+                auto originalStart = SimTime(c.get("originalStart").doubleValue());
+                return c.event.packet->hasBitError() && timing != nullptr &&
+                    timing->getStartTime() >= originalStart && timing->getStartTime() < originalStart + SimTime(copyDelay);
+            }).describe("without the drop, the overlapping transmission corrupts that original").within(0.001));
+    test.meanwhile(never(on("ap.wlan[0].mac.rx").signal("packetDropped").filterPacket("ieee80211mac.type == 32")
+                             .filterEvent(originalData).describe("the AP discards a copy of the test DATA frame").within(0.001)));
+    expectOpeningResponse(test,
+        on("ap.wlan[0].mac").signal("packetReceivedFromLower").filterPacket("ieee80211mac.type == 32")
+                  .filterEvent(originalData)
+                  .assertPacket("ieee80211mac.retry == false")
+                  .assertEvent([](const MatchContext& c) {
+                      auto timing = c.event.packet->findTag<SignalTimeInd>();
+                      auto originalStart = SimTime(c.get("originalStart").doubleValue());
+                      return !c.event.packet->hasBitError() && timing != nullptr &&
+                             timing->getStartTime() >= originalStart &&
+                             timing->getStartTime() < originalStart + SimTime(copyDelay) &&
+                             timing->getEndTime() - timing->getStartTime() > SimTime(copyDelay);
+                  })
+                  .describe("the AP receives the original DATA uncorrupted with airtime exceeding the copy delay"),
+        "has(Ieee80211AckFrame)", apTx, "sta1 receives the exact SIFS ACK to the unaffected DATA");
+    return test;
 }
+Define_ProtocolTest(wifi_drop_removes_energy) { return overlappingCopy("wifi_drop_removes_energy", true); }
+Define_ProtocolTest(wifi_overlap_energy_control) { return overlappingCopy("wifi_overlap_energy_control", false); }
 } // namespace protocoltest
 } // namespace inet
 
 %inifile: test.ini
 [General]
-*.tester.testName = "wifi_drop_removes_energy"
+cmdenv-express-mode = false
+*.radioMedium.cmdenv-log-level = info
+*.tester.testName = ${"wifi_drop_removes_energy","wifi_overlap_energy_control"}
 *.radioMedium.typename = "Ieee80211ScalarTapRadioMedium"
 *.sta1.app[0].stopTime = 1.001s
 include ../../ini/_g.ini
@@ -37,3 +78,10 @@ include ../../ini/_base.ini
 
 %contains: stdout
 PROTOCOLTEST wifi_drop_removes_energy: PASS
+%contains: stdout
+PROTOCOLTEST wifi_overlap_energy_control: PASS
+%not-contains: stdout
+: FAIL
+
+%contains: stdout
+TapRadioMedium: dropped 1, corrupted 0, mutated 0, copied 1

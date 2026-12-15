@@ -12,6 +12,7 @@ full STA stop, simplified STA stop, and the AP's static peer departure.
 #include <limits>
 
 #include "inet/common/Simsignals.h"
+#include "inet/common/packet/Packet.h"
 #include "inet/linklayer/ieee80211/mac/ratecontrol/AarfRateControl.h"
 #include "inet/linklayer/ieee80211/mgmt/Ieee80211MgmtAp.h"
 #include "inet/linklayer/ieee80211/mgmt/Ieee80211MgmtSta.h"
@@ -32,6 +33,14 @@ class RatePublicationAp : public Ieee80211MgmtAp
     uint64_t pendingTransaction(const MacAddress& address) const { return staList.at(address).pendingAssociationTransactionId; }
 
   protected:
+    void start() override
+    {
+        if (par("manualBeacon").boolValue())
+            Ieee80211MgmtApBase::start();
+        else
+            Ieee80211MgmtAp::start();
+    }
+
     virtual void sendManagementFrame(const char *name, const Ptr<Ieee80211MgmtFrame>& body,
             int subtype, const MacAddress& address, uint64_t transactionId = 0) override
     {
@@ -44,6 +53,33 @@ class RatePublicationAp : public Ieee80211MgmtAp
     }
 
   public:
+    void advertiseBeacon(const Ptr<const Ieee80211BeaconFrame>& advertisement)
+    {
+        Enter_Method("advertiseBeacon");
+        sendManagementFrame("RatePublicationBeacon", constPtrCast<Ieee80211BeaconFrame>(advertisement),
+                ST_BEACON, MacAddress::BROADCAST_ADDRESS);
+    }
+
+    void advertiseWithout54Mbps(const MacAddress& address)
+    {
+        Enter_Method("advertiseWithout54Mbps");
+        if (!beacon)
+            throw cRuntimeError("A Beacon is required before sending the refresh advertisement");
+        auto advertisement = makeShared<Ieee80211ProbeResponseFrame>();
+        advertisement->setSSID(beacon->getSSID());
+        advertisement->setChannelNumber(beacon->getChannelNumber());
+        advertisement->setBeaconInterval(beacon->getBeaconInterval());
+        advertisement->setSupportedRates(beacon->getSupportedRates());
+        advertisement->setExtendedSupportedRatesPresent(true);
+        auto extended = beacon->getExtendedSupportedRates();
+        if (extended.numRates != 4 || extended.rate[3] != 54 || extended.basicRate[3])
+            throw cRuntimeError("Expected 54 Mbps to be the last optional extended ERP rate");
+        extended.numRates--;
+        advertisement->setExtendedSupportedRates(extended);
+        advertisement->setChunkLength(beacon->getChunkLength() - B(1));
+        sendManagementFrame("RateRefreshProbeResponse", advertisement, ST_PROBERESPONSE, address);
+    }
+
     void request(const MacAddress& address, const Ptr<const Ieee80211AssociationRequestFrame>& body)
     {
         Enter_Method("request");
@@ -112,6 +148,16 @@ Define_Module(RatePublicationAp);
 class RatePublicationSta : public Ieee80211MgmtSta
 {
   public:
+    void requestUnauthenticatedTarget(const MacAddress& address)
+    {
+        Enter_Method("requestUnauthenticatedTarget");
+        auto ap = lookupAP(address);
+        if (!ap || !mib->bssStationData.isAssociated)
+            throw cRuntimeError("Expected an associated station with the target AP in its discovery cache");
+        ap->isAuthenticated = true; // The STA remembers authentication that the target AP does not have.
+        startReassociation(ap, SimTime(1));
+    }
+
     Ptr<const Ieee80211AssociationRequestFrame> request;
     bool captureOnly = false;
 
@@ -232,7 +278,19 @@ class RatePublicationTest : public cSimpleModule, public cListener
     Ieee80211Mib *apMib = nullptr;
     int rateNotifications = 0;
     int datarateNotifications = 0;
-    bool checkAtomicRates = false;
+    std::set<int> receivedRateAdvertisements;
+    cModule *staMac = nullptr;
+    cModule *apMac = nullptr;
+    bool refreshProbeReceived = false;
+    const MacAddress otherApAddress{"02:00:00:00:00:fe"};
+    bool otherBeaconReceived = false;
+    bool otherRefusalReceived = false;
+    int notificationsBeforeOtherAp = 0;
+    Ieee80211RateSetState ratesBeforeOtherAp;
+    Ptr<const Ieee80211BeaconFrame> expectedBeacon;
+    Ptr<const Ieee80211AssociationResponseFrame> expectedAssociationResponse;
+    int associationPublications = 0;
+    std::map<const Ieee80211Mib *, Ieee80211RateSetState> localRatesBeforeStop;
     bool checkTeardown = false;
     int teardownNotifications = 0;
     int simpleTeardownNotifications = 0;
@@ -241,6 +299,13 @@ class RatePublicationTest : public cSimpleModule, public cListener
     bool checkApCleanup = false;
     bool checkApStop = false;
     Ieee80211Mib::BssMemberStatus expectedApState = Ieee80211Mib::AUTHENTICATED;
+
+    void checkStoppedRates(const Ieee80211Mib *mib) const
+    {
+        const auto& bss = mib->getBssRateSet();
+        ASSERT(!bss.supported.known && !bss.basic.known && !bss.operational.known);
+        ASSERT(mib->getLocalRateSet() == localRatesBeforeStop.at(mib));
+    }
 
     void checkClearedRates(Ieee80211Mib *mib, const MacAddress& peer)
     {
@@ -280,6 +345,83 @@ class RatePublicationTest : public cSimpleModule, public cListener
         ASSERT(state.supported.htMcs.empty() && state.operational.htMcs.empty() && state.basic.htMcs.empty());
     }
 
+    template<typename Frame>
+    void checkReceivedRateElements(const Packet *packet, b headerLength, size_t offset, bool apAdvertisement)
+    {
+        Packet body("received-rate-advertisement", packet->peekDataAt<Frame>(headerLength));
+        const auto bytes = body.peekDataAsBytes()->getBytes();
+        const std::set<uint8_t> expected = {2, 4, 11, 12, 18, 22, 24, 36, 48, 72, 96, 108};
+        const std::set<uint8_t> expectedBasic = {2, 4, 11, 12, 22, 24, 48};
+        std::set<uint8_t> rates, basic;
+        bool supported = false, extended = false;
+        while (offset + 2 <= bytes.size()) {
+            const auto id = bytes[offset++];
+            const auto length = bytes[offset++];
+            if (offset + length > bytes.size())
+                throw cRuntimeError("Truncated management information element");
+            if (id == 1 || id == 50) {
+                if ((id == 1 && (supported || length != 8)) || (id == 50 && (extended || length != 4)))
+                    throw cRuntimeError("Unexpected Supported Rates element length or duplication");
+                supported |= id == 1;
+                extended |= id == 50;
+                for (auto index = offset; index < offset + length; ++index) {
+                    uint8_t rate = bytes[index] & 0x7f;
+                    if (!rates.insert(rate).second)
+                        throw cRuntimeError("Repeated legacy rate in management information elements");
+                    if (bytes[index] & 0x80)
+                        basic.insert(rate);
+                }
+            }
+            offset += length;
+        }
+        if (offset != bytes.size() || !supported || !extended || rates != expected ||
+                (apAdvertisement && basic != expectedBasic))
+            throw cRuntimeError("Incorrect encoded ERP rates in received management frame");
+    }
+
+    void receiveSignal(cComponent *source, simsignal_t id, cObject *value, cObject *details) override
+    {
+        auto packet = check_and_cast<Packet *>(value);
+        auto header = dynamicPtrCast<const Ieee80211MgmtHeader>(packet->peekAtFront<Ieee80211MacHeader>());
+        if (!header || !packet->findTag<SignalTimeInd>())
+            return;
+        auto type = header->getType();
+        if (source == staMac && header->getTransmitterAddress() == otherApAddress && !packet->hasBitError()) {
+            if (type == ST_BEACON) {
+                checkReceivedRateElements<Ieee80211BeaconFrame>(packet, header->getChunkLength(), 12, true);
+                otherBeaconReceived = true;
+            }
+            else if (type == ST_REASSOCIATIONRESPONSE && header->getReceiverAddress() == staMib->address) {
+                auto body = packet->peekDataAt<Ieee80211ReassociationResponseFrame>(header->getChunkLength());
+                if (body->getStatusCode() != SC_UNSPECIFIED || body->getAid() != 0)
+                    throw cRuntimeError("Unexpected response from the unauthenticated target AP");
+                otherRefusalReceived = true;
+            }
+            return;
+        }
+        if (header->getTransmitterAddress() == apMib->address && source == staMac) {
+            if (type == ST_BEACON)
+                checkReceivedRateElements<Ieee80211BeaconFrame>(packet, header->getChunkLength(), 12, true);
+            else if (type == ST_ASSOCIATIONRESPONSE && header->getReceiverAddress() == staMib->address)
+                checkReceivedRateElements<Ieee80211AssociationResponseFrame>(packet, header->getChunkLength(), 6, true);
+            else if (type == ST_PROBERESPONSE && header->getReceiverAddress() == staMib->address) {
+                auto body = packet->peekDataAt<Ieee80211ProbeResponseFrame>(header->getChunkLength());
+                if (body->getExtendedSupportedRatesPresent() && body->getExtendedSupportedRates().numRates == 3)
+                    refreshProbeReceived = true;
+                return;
+            }
+            else
+                return;
+        }
+        else if (type == ST_ASSOCIATIONREQUEST && header->getTransmitterAddress() == staMib->address &&
+                header->getReceiverAddress() == apMib->address &&
+                source == apMac)
+            checkReceivedRateElements<Ieee80211AssociationRequestFrame>(packet, header->getChunkLength(), 4, false);
+        else
+            return;
+        receivedRateAdvertisements.insert(type);
+    }
+
     virtual int numInitStages() const override { return NUM_INIT_STAGES; }
 
     virtual void initialize(int stage) override
@@ -307,6 +449,15 @@ class RatePublicationTest : public cSimpleModule, public cListener
             simpleSta->subscribe(Ieee80211Mib::rateStateChangedSignal, this);
             simpleAp->subscribe(Ieee80211Mib::rateStateChangedSignal, this);
             getModuleByPath("^.sta")->subscribe(cComponent::registerSignal("datarateChanged"), this);
+            staMac = getModuleByPath("^.sta.wlan[0].mac");
+            apMac = getModuleByPath("^.ap.wlan[0].mac");
+            staMac->subscribe(packetReceivedFromLowerSignal, this);
+            apMac->subscribe(packetReceivedFromLowerSignal, this);
+            scheduleAt(SimTime(420, SIMTIME_MS), new cMessage("advertiseRates"));
+            scheduleAt(SimTime(430, SIMTIME_MS), new cMessage("checkRefreshedRates"));
+            scheduleAt(SimTime(440, SIMTIME_MS), new cMessage("advertiseOtherBss"));
+            scheduleAt(SimTime(450, SIMTIME_MS), new cMessage("requestOtherBss"));
+            scheduleAt(SimTime(460, SIMTIME_MS), new cMessage("checkOtherRefusal"));
             scheduleAt(SimTime(500, SIMTIME_MS), new cMessage("checkAssociation"));
             scheduleAt(SimTime(630, SIMTIME_MS), new cMessage("checkStops"));
         }
@@ -322,7 +473,7 @@ class RatePublicationTest : public cSimpleModule, public cListener
                 ASSERT(apMib->bssAccessPointData.associationIds.empty());
                 if (checkApStop) {
                     ASSERT(apMib->bssAccessPointData.stations.empty());
-                    ASSERT(!apMib->getBssRateSet().operational.known);
+                    checkStoppedRates(apMib);
                 }
                 else {
                     ASSERT(apMib->bssAccessPointData.stations.at(staMib->address) == expectedApState);
@@ -338,6 +489,7 @@ class RatePublicationTest : public cSimpleModule, public cListener
         auto simpleAp = getMib("simpleAp");
         if (source == simpleSta) {
             checkClearedRates(simpleSta, simpleAp->address);
+            checkStoppedRates(simpleSta);
             simpleTeardownNotifications++;
             return;
         }
@@ -349,6 +501,11 @@ class RatePublicationTest : public cSimpleModule, public cListener
                 ASSERT(simpleAp->getBssRateSet().operational.known);
                 checkClearedRates(simpleSta, simpleAp->address);
             }
+            else {
+                ASSERT(simpleAp->bssAccessPointData.stations.empty());
+                ASSERT(simpleAp->bssAccessPointData.associationIds.empty());
+                checkStoppedRates(simpleAp);
+            }
             simpleDepartureNotifications++;
             return;
         }
@@ -358,12 +515,24 @@ class RatePublicationTest : public cSimpleModule, public cListener
             auto sta = check_and_cast<RatePublicationSta *>(getModuleByPath("^.sta.wlan[0].mgmt"));
             ASSERT(sta->getAssociatedAp()->address.isUnspecified());
             ASSERT(!sta->hasBeaconTimeout());
+            if (checkApStop)
+                checkStoppedRates(staMib);
             teardownNotifications++;
         }
-        if (checkAtomicRates) {
+        if (expectedBeacon != nullptr) {
             ASSERT(staMib->bssStationData.isAssociated);
             ASSERT(staMib->findPeerRateSet(apMib->address) != nullptr);
-            ASSERT(staMib->getBssRateSet() == *staMib->findPeerRateSet(apMib->address));
+            checkRates(staMib->getBssRateSet(), expectedBeacon);
+            checkRates(*staMib->findPeerRateSet(apMib->address), expectedBeacon);
+        }
+        if (expectedAssociationResponse != nullptr && staMib->bssStationData.isAssociated) {
+            auto sta = check_and_cast<RatePublicationSta *>(getModuleByPath("^.sta.wlan[0].mgmt"));
+            ASSERT(sta->getAssociatedAp()->address == apMib->address);
+            ASSERT(sta->hasBeaconTimeout());
+            ASSERT(staMib->findPeerRateSet(apMib->address) != nullptr);
+            checkRates(staMib->getBssRateSet(), expectedAssociationResponse);
+            checkRates(*staMib->findPeerRateSet(apMib->address), expectedAssociationResponse);
+            associationPublications++;
         }
     }
 
@@ -374,6 +543,60 @@ class RatePublicationTest : public cSimpleModule, public cListener
 
     virtual void handleMessage(cMessage *message) override
     {
+        auto checkUnchangedActiveRates = [&]() {
+            auto peer = staMib->findPeerRateSet(apMib->address);
+            if (!staMib->bssStationData.isAssociated || staMib->bssData.bssid != apMib->address ||
+                    staMib->getBssRateSet() != ratesBeforeOtherAp || !peer || *peer != ratesBeforeOtherAp ||
+                    staMib->findPeerRateSet(otherApAddress) || rateNotifications != notificationsBeforeOtherAp)
+                throw cRuntimeError("An unrelated AP changed the active BSS or peer rate publication");
+        };
+        if (message->isName("advertiseOtherBss")) {
+            auto ap = check_and_cast<RatePublicationAp *>(getModuleByPath("^.ap.wlan[0].mgmt"));
+            auto other = check_and_cast<RatePublicationAp *>(getModuleByPath("^.otherAp.wlan[0].mgmt"));
+            ratesBeforeOtherAp = staMib->getBssRateSet();
+            if (!ap->beacon || ratesBeforeOtherAp.operational.legacyRates.count(Mbps(54)))
+                throw cRuntimeError("The other BSS must advertise rates different from the active BSS");
+            notificationsBeforeOtherAp = rateNotifications;
+            other->advertiseBeacon(ap->beacon);
+            delete message;
+            return;
+        }
+        if (message->isName("requestOtherBss")) {
+            if (!otherBeaconReceived)
+                throw cRuntimeError("The unrelated Beacon did not reach the station");
+            checkUnchangedActiveRates();
+            auto sta = check_and_cast<RatePublicationSta *>(getModuleByPath("^.sta.wlan[0].mgmt"));
+            sta->requestUnauthenticatedTarget(otherApAddress);
+            delete message;
+            return;
+        }
+        if (message->isName("checkOtherRefusal")) {
+            if (!otherRefusalReceived)
+                throw cRuntimeError("The target refusal did not reach the station");
+            checkUnchangedActiveRates();
+            auto ap = check_and_cast<RatePublicationAp *>(getModuleByPath("^.ap.wlan[0].mgmt"));
+            ap->advertiseBeacon(ap->beacon);
+            delete message;
+            return;
+        }
+        if (message->isName("advertiseRates")) {
+            auto ap = check_and_cast<RatePublicationAp *>(getModuleByPath("^.ap.wlan[0].mgmt"));
+            if (!staMib->bssStationData.isAssociated ||
+                    !staMib->getBssRateSet().operational.legacyRates.count(Mbps(54)))
+                throw cRuntimeError("Expected the station to associate before the over-the-air rate refresh");
+            ap->advertiseWithout54Mbps(staMib->address);
+            delete message;
+            return;
+        }
+        if (message->isName("checkRefreshedRates")) {
+            auto peer = staMib->findPeerRateSet(apMib->address);
+            const auto& bss = staMib->getBssRateSet();
+            if (!refreshProbeReceived || !staMib->bssStationData.isAssociated || !peer || *peer != bss ||
+                    bss.operational.legacyRates.count(Mbps(54)) || !bss.operational.legacyRates.count(Mbps(48)))
+                throw cRuntimeError("An over-the-air Probe Response from the associated AP did not refresh the published rates");
+            delete message;
+            return;
+        }
         if (!strcmp(message->getName(), "checkStops")) {
             ASSERT(apCleanupNotifications == 4);
             ASSERT(simpleTeardownNotifications == 1);
@@ -381,8 +604,7 @@ class RatePublicationTest : public cSimpleModule, public cListener
             ASSERT(teardownNotifications == 3); // Disassociation, replacement, and stop.
             for (auto node : {"ap", "sta", "simpleAp", "simpleSta"}) {
                 auto mib = getMib(node);
-                ASSERT(!mib->getBssRateSet().basic.known);
-                ASSERT(mib->getLocalRateSet().operational.known);
+                checkStoppedRates(mib);
                 ASSERT(mib->findPeerRateSet(apMib->address) == nullptr);
                 ASSERT(mib->findPeerRateSet(staMib->address) == nullptr);
                 ASSERT(mib->findPeerRateSet(getMib("simpleAp")->address) == nullptr);
@@ -394,6 +616,8 @@ class RatePublicationTest : public cSimpleModule, public cListener
         }
         auto ap = check_and_cast<RatePublicationAp *>(getModuleByPath("^.ap.wlan[0].mgmt"));
         auto sta = check_and_cast<RatePublicationSta *>(getModuleByPath("^.sta.wlan[0].mgmt"));
+        if (receivedRateAdvertisements != std::set<int>{ST_BEACON, ST_ASSOCIATIONREQUEST, ST_ASSOCIATIONRESPONSE})
+            throw cRuntimeError("Missing Beacon, Association Request, or Association Response at the receiving MAC");
         ASSERT(staMib->bssStationData.isAssociated);
         ASSERT(apMib->bssAccessPointData.stations.at(staMib->address) == Ieee80211Mib::ASSOCIATED);
         ASSERT(ap->beacon != nullptr && ap->response != nullptr && sta->request != nullptr);
@@ -420,20 +644,34 @@ class RatePublicationTest : public cSimpleModule, public cListener
         changed->setExtendedSupportedRatesPresent(true);
         changed->setChunkLength(B(30));
         const MacAddress other("02:00:00:00:00:ff");
+        auto checkOriginalActiveRates = [&]() {
+            ASSERT(staMib->bssStationData.isAssociated);
+            ASSERT(staMib->getBssRateSet() == original);
+            const auto *peer = staMib->findPeerRateSet(apMib->address);
+            ASSERT(peer != nullptr && *peer == original);
+        };
+        int discoveryNotifications = rateNotifications;
         sta->advertisement(other, changed);
-        ASSERT(staMib->getBssRateSet() == original);
+        checkOriginalActiveRates();
         ASSERT(staMib->findPeerRateSet(other) == nullptr);
+        ASSERT(rateNotifications == discoveryNotifications);
+        expectedBeacon = changed;
         sta->advertisement(apMib->address, changed, true);
-        ASSERT(staMib->getBssRateSet() == original);
+        checkRates(staMib->getBssRateSet(), Ptr<const Ieee80211BeaconFrame>(changed));
+        ASSERT(*staMib->findPeerRateSet(apMib->address) == staMib->getBssRateSet());
+        expectedBeacon = ap->beacon;
+        sta->advertisement(apMib->address, ap->beacon);
+        expectedBeacon = nullptr;
+        checkOriginalActiveRates();
         sta->refuse(other);
-        ASSERT(staMib->bssStationData.isAssociated);
-        ASSERT(staMib->getBssRateSet() == original);
-        ASSERT(*staMib->findPeerRateSet(apMib->address) == original);
+        checkOriginalActiveRates();
         auto invalid = makeShared<Ieee80211BeaconFrame>(*changed);
         rates.rate[0] = 6.1;
         invalid->setSupportedRates(rates);
+        int beforeInvalidRate = rateNotifications;
         sta->advertisement(apMib->address, invalid);
-        ASSERT(staMib->getBssRateSet() == original);
+        checkOriginalActiveRates();
+        ASSERT(rateNotifications == beforeInvalidRate);
 
         int beforeInvalid = rateNotifications;
         for (bool extendedElement : {false, true}) {
@@ -470,26 +708,37 @@ class RatePublicationTest : public cSimpleModule, public cListener
         auto selectedMode = rateControl->getRate(apMib->address);
         int notifications = rateNotifications;
         int datarates = datarateNotifications;
-        checkAtomicRates = true;
+        expectedBeacon = changed;
         sta->advertisement(apMib->address, changed);
         ASSERT(rateNotifications == notifications + 1);
-        checkRates(staMib->getBssRateSet(), Ptr<const Ieee80211BeaconFrame>(changed));
+        checkRates(staMib->getBssRateSet(), expectedBeacon);
+        ASSERT(staMib->findPeerRateSet(apMib->address) != nullptr);
+        checkRates(*staMib->findPeerRateSet(apMib->address), expectedBeacon);
         ASSERT(staMib->getBssRateSet().basic.known && staMib->getBssRateSet().basic.legacyRates.empty());
         sta->advertisement(apMib->address, changed);
         ASSERT(rateNotifications == notifications + 1);
         ASSERT(rateControl->getRate(apMib->address) == selectedMode);
         ASSERT(datarateNotifications == datarates);
-        checkAtomicRates = false;
-        std::cout << "Beacon refresh is atomic; scan, probe, refusal, and invalid rates preserve active records.\n";
+        expectedBeacon = nullptr;
+        std::cout << "Beacon and associated probe refresh are atomic; unrelated scan, refusal, and invalid rates preserve active records.\n";
         std::cout << "Known empty basic rates differ from unknown rates; duplicate updates emit no notification.\n";
 
         auto oldPeer = *apMib->findPeerRateSet(staMib->address);
+        const auto& basicRates = apMib->getBssRateSet().basic.legacyRates;
+        std::vector<bps> optionalRates;
+        for (auto rate : oldPeer.operational.legacyRates)
+            if (!basicRates.count(rate))
+                optionalRates.push_back(rate);
+        ASSERT(basicRates.size() < 8 && optionalRates.size() >= 2);
+        Ieee80211SupportedRatesElement associationRates;
+        for (auto rate : basicRates)
+            associationRates.rate[associationRates.numRates++] = rate.get<Mbps>();
+        associationRates.rate[associationRates.numRates++] = optionalRates.front().get<Mbps>();
         auto request = makeShared<Ieee80211AssociationRequestFrame>(*sta->request);
-        rates.rate[0] = 6;
-        rates.basicRate[0] = true;
-        request->setSupportedRates(rates);
+        request->setSupportedRates(associationRates);
         request->setExtendedSupportedRatesPresent(false);
         request->setExtendedSupportedRates(Ieee80211ExtendedSupportedRatesElement());
+        request->setChunkLength(B(8 + strlen(request->getSSID()) + associationRates.numRates));
         ap->request(staMib->address, request);
         ASSERT(*apMib->findPeerRateSet(staMib->address) == oldPeer);
         ap->complete(staMib->address, FRAME_TRANSMISSION_STATUS_ACKNOWLEDGED, false, true);
@@ -501,13 +750,16 @@ class RatePublicationTest : public cSimpleModule, public cListener
         ap->request(staMib->address, request);
         ap->complete(staMib->address, FRAME_TRANSMISSION_STATUS_ACKNOWLEDGED);
         checkRates(*apMib->findPeerRateSet(staMib->address), Ptr<const Ieee80211AssociationRequestFrame>(request), false);
+        auto associatedRates = *apMib->findPeerRateSet(staMib->address);
         auto reassociation = makeShared<Ieee80211ReassociationRequestFrame>();
-        rates.rate[0] = 12;
-        reassociation->setSupportedRates(rates);
+        auto reassociationRates = associationRates;
+        reassociationRates.rate[reassociationRates.numRates - 1] = optionalRates[1].get<Mbps>();
+        reassociation->setSupportedRates(reassociationRates);
+        reassociation->setSSID(request->getSSID());
         reassociation->setCurrentAP(apMib->address);
-        reassociation->setChunkLength(B(12));
+        reassociation->setChunkLength(B(14 + strlen(reassociation->getSSID()) + reassociationRates.numRates));
         ap->request(staMib->address, reassociation);
-        ASSERT(apMib->findPeerRateSet(staMib->address)->operational.legacyRates == std::set<bps>({Mbps(6)}));
+        ASSERT(*apMib->findPeerRateSet(staMib->address) == associatedRates);
         ap->complete(staMib->address, FRAME_TRANSMISSION_STATUS_ACKNOWLEDGED);
         checkRates(*apMib->findPeerRateSet(staMib->address), Ptr<const Ieee80211ReassociationRequestFrame>(reassociation), false);
         auto bss = apMib->getBssRateSet();
@@ -522,6 +774,7 @@ class RatePublicationTest : public cSimpleModule, public cListener
             ap->request(staMib->address, request);
             ap->complete(staMib->address, FRAME_TRANSMISSION_STATUS_ACKNOWLEDGED);
             ap->request(staMib->address, request); // Keep a pending response during cleanup.
+            ASSERT(ap->pendingTransaction(staMib->address) != 0);
             checkApCleanup = true;
             int before = apCleanupNotifications;
             if (deauth)
@@ -542,15 +795,25 @@ class RatePublicationTest : public cSimpleModule, public cListener
         std::cout << "AP peer rates commit after the final ACK; departure and association loss clear the correct records.\n";
         ap->request(staMib->address, request);
         ap->complete(staMib->address, FRAME_TRANSMISSION_STATUS_ACKNOWLEDGED);
+        expectedAssociationResponse = ap->response;
+        ASSERT(expectedAssociationResponse != nullptr);
         sta->associateAgain(apMib->address, ap->response);
-        ASSERT(staMib->getBssRateSet().operational.known);
-        ASSERT(staMib->findPeerRateSet(apMib->address) != nullptr);
+        ASSERT(associationPublications == 1);
         ASSERT(apMib->findPeerRateSet(staMib->address) != nullptr);
         checkTeardown = true;
         sta->replaceAssociation(apMib->address, ap->response);
         ASSERT(teardownNotifications == 2);
+        ASSERT(associationPublications == 2);
         ASSERT(staMib->bssStationData.isAssociated);
-        ASSERT(staMib->getBssRateSet() == *staMib->findPeerRateSet(apMib->address));
+        ASSERT(sta->hasBeaconTimeout());
+        checkRates(staMib->getBssRateSet(), expectedAssociationResponse);
+        ASSERT(staMib->findPeerRateSet(apMib->address) != nullptr);
+        checkRates(*staMib->findPeerRateSet(apMib->address), expectedAssociationResponse);
+        expectedAssociationResponse = nullptr;
+        for (auto node : {"ap", "sta", "simpleAp", "simpleSta"}) {
+            auto mib = getMib(node);
+            localRatesBeforeStop.emplace(mib, mib->getLocalRateSet());
+        }
         checkApCleanup = checkApStop = true;
         delete message;
     }
@@ -574,6 +837,7 @@ import inet.physicallayer.wireless.ieee80211.packetlevel.Ieee80211ScalarRadioMed
 simple RatePublicationAp extends Ieee80211MgmtAp
 {
     parameters:
+        bool manualBeacon = default(false);
         @class(::inet::ieee80211::RatePublicationAp);
 }
 
@@ -595,6 +859,7 @@ network RatePublicationNetwork
         radioMedium: Ieee80211ScalarRadioMedium;
         scenarioManager: ScenarioManager;
         ap: AccessPoint;
+        otherAp: AccessPoint;
         sta: WirelessHost;
         simpleAp: AccessPoint;
         simpleSta: WirelessHost;
@@ -612,6 +877,9 @@ cmdenv-express-mode = true
 record-vector-results = false
 record-scalar-results = false
 *.ap.wlan[0].mgmt.typename = "RatePublicationAp"
+*.otherAp.wlan[0].mgmt.typename = "RatePublicationAp"
+*.otherAp.wlan[0].mgmt.manualBeacon = true
+*.otherAp.wlan[0].address = "02:00:00:00:00:FE"
 *.sta.wlan[0].mgmt.typename = "RatePublicationSta"
 *.sta.wlan[0].agent.typename = "Ieee80211AgentSta"
 *.sta.wlan[0].agent.startingTime = 0s
@@ -667,7 +935,7 @@ record-scalar-results = false
 Full and simplified management publish local, BSS, and peer rates.
 
 %contains: stdout
-Beacon refresh is atomic; scan, probe, refusal, and invalid rates preserve active records.
+Beacon and associated probe refresh are atomic; unrelated scan, refusal, and invalid rates preserve active records.
 
 %contains: stdout
 Known empty basic rates differ from unknown rates; duplicate updates emit no notification.

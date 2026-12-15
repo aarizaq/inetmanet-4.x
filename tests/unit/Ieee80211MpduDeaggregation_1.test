@@ -4,6 +4,7 @@ Cover lengths, alignment, truncation, final padding, and delimiter error flags.
 
 %includes:
 // Author: Miguel González-López
+#include <string>
 #include <tuple>
 #include "inet/common/packet/chunk/BytesChunk.h"
 #include "inet/linklayer/ieee80211/mac/aggregation/MpduDeaggregation.h"
@@ -36,6 +37,24 @@ static auto inspect(const Packet *packet, B offset, B length)
 }
 
 %activity:
+// IEEE Std 802.11-2024, 9.7.1 and 9.7.2. These delimiters were calculated
+// independently for lengths zero, one and twenty. The 1-byte MPDU is
+// followed by three padding octets and then a 20-byte final MPDU.
+std::vector<uint8_t> wireBytes = {
+    0x00, 0x00, 0x14, 0x4E,
+    0x10, 0x00, 0x01, 0x4E, 0xA5, 0, 0, 0,
+    0x40, 0x01, 0xD1, 0x4E,
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19
+};
+Packet wireLayout("independent-wire-layout", makeShared<BytesChunk>(wireBytes));
+const std::vector<std::tuple<bool, B, B, bool>> expectedWireLayout = {
+    {true, B(0), B(4), true},
+    {true, B(4), B(4), true}, {false, B(8), B(1), true},
+    {true, B(12), B(4), true}, {false, B(16), B(20), true}
+};
+if (inspect(&wireLayout, B(0), B(wireBytes.size())) != std::make_pair(true, expectedWireLayout))
+    throw cRuntimeError("A-MPDU traversal disagrees with the independent delimiter and padding layout");
+
 for (int length : {0, 1, 2, 3, 4, 4095}) {
     Packet packet("layout");
     appendMember(packet, 0);
@@ -47,11 +66,17 @@ for (int length : {0, 1, 2, 3, 4, 4095}) {
         appendMember(packet, 20);
     }
     auto result = inspect(&packet, B(0), B(packet.getDataLength()));
-    ASSERT(result.first);
-    ASSERT(result.second.size() == (length ? 5 : 2));
-    ASSERT(std::get<0>(result.second.front()));
-    for (const auto& chunk : result.second)
-        ASSERT(std::get<1>(chunk) + std::get<2>(chunk) <= packet.getDataLength());
+    std::vector<std::tuple<bool, B, B, bool>> expected = {
+        {true, B(0), B(4), true},
+        {true, B(4), B(4), true}
+    };
+    if (length) {
+        B finalDelimiter(8 + ((length + 3) / 4) * 4);
+        expected.emplace_back(false, B(8), B(length), true);
+        expected.emplace_back(true, finalDelimiter, B(4), true);
+        expected.emplace_back(false, finalDelimiter + B(4), B(20), true);
+    }
+    ASSERT(result.first && result.second == expected);
     auto bytes = packet.peekAllAsBytes()->getBytes();
     Packet independent("wire", makeShared<BytesChunk>(bytes));
     ASSERT(inspect(&independent, B(0), B(bytes.size())) == result);
@@ -61,6 +86,21 @@ for (int length : {0, 1, 2, 3, 4, 4095}) {
         ASSERT(!inspect(&truncated, B(0), B(bytes.size())).first);
     }
 }
+Packet embedded("embedded");
+appendMember(embedded, 0); // A valid delimiter before the selected range.
+appendMember(embedded, 20);
+appendMember(embedded, 0); // A valid delimiter beyond the selected range.
+const std::vector<std::tuple<bool, B, B, bool>> expectedSubrange = {
+    {true, B(0), B(4), true},
+    {false, B(4), B(20), true}
+};
+auto subrange = inspect(&embedded, B(4), B(24));
+ASSERT(subrange.first && subrange.second == expectedSubrange);
+auto shortSubrange = inspect(&embedded, B(4), B(23));
+ASSERT(!shortSubrange.first && shortSubrange.second.size() == 1 && !std::get<3>(shortSubrange.second.front()));
+auto outsidePacket = inspect(&embedded, B(4), B(29));
+ASSERT(!outsidePacket.first && outsidePacket.second.empty());
+
 auto incorrectDelimiter = makeShared<Ieee80211MpduSubframeHeader>();
 incorrectDelimiter->setLength(0);
 incorrectDelimiter->markIncorrect();
@@ -88,14 +128,21 @@ auto refused = inspect(&missingMember, B(0), B(4));
 ASSERT(!refused.first && refused.second.size() == 1 && !std::get<3>(refused.second.front()));
 for (int size : {0, 1, 2, 3}) {
     Packet shortInput("short", makeShared<BytesChunk>(std::vector<uint8_t>(size, 0)));
-    ASSERT(inspect(&shortInput, B(0), B(size)).second.empty());
+    auto result = inspect(&shortInput, B(0), B(size));
+    ASSERT(result.first == (size == 0) && result.second.empty());
 }
 auto tooLong = makeShared<Ieee80211MpduSubframeHeader>();
 tooLong->setLength(4096);
 Packet overflow("overflow", tooLong);
 bool refusedEncoding = false;
-try { overflow.peekAllAsBytes(); }
-catch (const cRuntimeError&) { refusedEncoding = true; }
+try {
+    overflow.peekAllAsBytes();
+}
+catch (const cRuntimeError& error) {
+    if (std::string(error.what()).find("HT MPDU delimiter length is outside the 12-bit range: 4096") == std::string::npos)
+        throw;
+    refusedEncoding = true;
+}
 ASSERT(refusedEncoding);
 EV << "MPDU traversal checks passed\n";
 

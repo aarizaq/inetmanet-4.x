@@ -8,10 +8,10 @@ Two further runs use a permanently slower CTS. Check delivery of the original
 head under a new RTS when neither MSDU fits, and under the original CTS when
 one fits even though a fresh DATA rate query would choose 6 Mbps.
 
-%extraargs: -r 0..3
+%extraargs: -r 0..4
 
 %file: BasicOpeningTightTxop.cc
-#include "BlockAckLifecycleTestSupport.h"
+#include "WifiBasicOpeningTestSupport.h"
 #include "inet/linklayer/ieee80211/mac/rateselection/QosRateSelection.h"
 #include "inet/linklayer/ieee8022/Ieee8022SnapHeader_m.h"
 #include "inet/networklayer/ipv4/Ipv4Header_m.h"
@@ -33,9 +33,25 @@ class TightOpeningRateSelection : public QosRateSelection
 {
   public:
     void lowerDataMode() { dataFrameMode = modeSet->getMode(bps(6000000)); }
+    const physicallayer::IIeee80211Mode *computeResponseCtsFrameMode(Packet *packet, const Ptr<const Ieee80211RtsFrame>& header, ResponseQueryRole role) override
+    {
+        // The slow-CTS cases deliberately exercise a prediction mismatch.
+        auto bitrate = bps(par("responseCtsFrameBitrate").doubleValue());
+        return bitrate > bps(0) ? modeSet->getMode(bitrate) : QosRateSelection::computeResponseCtsFrameMode(packet, header, role);
+    }
 };
 Define_Module(TightOpeningRateSelection);
 
+class TightOpeningPeerHcf : public BlockAckLifecycleHcf
+{
+  protected:
+    void doBuildInside() override
+    {
+        BlockAckLifecycleHcf::doBuildInside();
+        getSubmodule("rateSelection")->deleteModule();
+        cModuleType::get("TightOpeningRateSelection")->create("rateSelection", this)->buildInside();
+    }
+};
 class TightOpeningHcf : public BlockAckLifecycleHcf
 {
   private:
@@ -44,6 +60,7 @@ class TightOpeningHcf : public BlockAckLifecycleHcf
     bool rateLowered = false;
     int burstRts = 0;
     int64_t openingSourceId = -1;
+    const physicallayer::IIeee80211Mode *admittedDataMode = nullptr;
 
   protected:
     void doBuildInside() override
@@ -67,7 +84,8 @@ class TightOpeningHcf : public BlockAckLifecycleHcf
         auto data = dynamicPtrCast<const Ieee80211DataHeader>(packet->peekAtFront<Ieee80211MacHeader>());
         bool shortCts = par("shortCts").intValue() != 0;
         auto context = frameSequenceHandler->getContext();
-        if (auto step = dynamic_cast<RtsTransmitStep *>(context->getLastStep())) {
+        auto step = dynamic_cast<RtsTransmitStep *>(context->getLastStep());
+        if (step) {
             auto frames = context->getInProgressFrames();
             auto protectedData = dynamicPtrCast<const Ieee80211DataHeader>(step->getProtectedFrame()->peekAtFront<Ieee80211MacHeader>());
             if (!openingSequence.isSpecified() && protectedData && protectedData->getAMsduPresent() && protectedData->getAckPolicy() == BLOCK_ACK) {
@@ -75,10 +93,11 @@ class TightOpeningHcf : public BlockAckLifecycleHcf
                 openingDatagram = firstDatagramIdentification(step->getProtectedFrame());
                 openingSourceId = frames->peekFrameToTransmit()->getId();
             }
-            if (shortCts && openingSequence.isSpecified() && ++burstRts == 2) {
+            if (shortCts && openingSequence.isSpecified() && burstRts == 1) {
                 auto head = frames->peekFrameToTransmit();
                 if (!head || head->getId() != openingSourceId || frames->containsFrame(head) ||
-                    !protectedData || protectedData->getAMsduPresent() || protectedData->getSequenceNumber() != openingSequence)
+                    !protectedData || protectedData->getAMsduPresent() || protectedData->getSequenceNumber() != openingSequence ||
+                    firstDatagramIdentification(step->getProtectedFrame()) != openingDatagram)
                     throw cRuntimeError("The next RTS must protect a single preview of the still-queued head");
             }
         }
@@ -87,15 +106,20 @@ class TightOpeningHcf : public BlockAckLifecycleHcf
         const physicallayer::IIeee80211Mode *admittedMode = nullptr;
         if (single) {
             admittedMode = packet->getTag<physicallayer::Ieee80211ModeReq>()->getMode();
-            if (par("shortCts").intValue() == 2)
+            if (par("shortCts").intValue() == 2) {
                 check_and_cast<TightOpeningRateSelection *>(getSubmodule("rateSelection"))->lowerDataMode();
+                rateLowered = true;
+            }
         }
         bool accepted = BlockAckLifecycleHcf::transmitFrame(packet, ifs);
+        if (accepted && step && shortCts && openingSequence.isSpecified())
+            burstRts++;
         if (accepted && single) {
             auto cts = check_and_cast<IReceiveStep *>(context->getStepBeforeLast())->getReceivedFrame()->peekAtFront<Ieee80211CtsFrame>();
             auto sentMode = packet->getTag<physicallayer::Ieee80211ModeReq>()->getMode();
             if (sentMode != admittedMode || ifs + sentMode->getDuration(packet->getDataLength()) > cts->getDurationField())
                 throw cRuntimeError("Single MSDU must use the admitted mode and fit the received CTS");
+            admittedDataMode = admittedMode;
             if (burstRts != (par("shortCts").intValue() == 1 ? 2 : 1))
                 throw cRuntimeError("Unexpected number of RTS attempts for the queue head: %d", burstRts);
         }
@@ -112,8 +136,11 @@ class TightOpeningHcf : public BlockAckLifecycleHcf
     const SequenceNumberCyclic& getOpeningSequence() const { return openingSequence; }
     int getOpeningDatagram() const { return openingDatagram; }
     bool hasLoweredRate() const { return rateLowered; }
+    const physicallayer::IIeee80211Mode *getAdmittedDataMode() const { return admittedDataMode; }
+    TxopProcedure *getVoiceGrant() const { return edca->getEdcaf(AC_VO)->getTxopProcedure(); }
 };
 Define_Module(TightOpeningHcf);
+Define_Module(TightOpeningPeerHcf);
 
 static TightOpeningHcf *tightOpeningHcf()
 {
@@ -124,13 +151,14 @@ static TightOpeningHcf *tightOpeningHcf()
 Define_ProtocolTest(wifi_basic_opening_tight_txop)
 {
     auto test = ProtocolTest("wifi_basic_opening_tight_txop");
+    auto apTransmissions = observeOpeningApTransmissions(test);
     if (tightOpeningHcf()->par("dropCts").boolValue())
         test.intercept(tap("radioMedium").from("ap").to("sta1").filterPacket("has(Ieee80211CtsFrame)")
             .nth(2).drop().describe("lose CTS for the first aggregate after the initial Normal Ack DATA"));
-    test
-        .once(on("sta1.wlan[0].mac").signal("packetReceivedFromLower").filterPacket("has(Ieee80211AddbaResponse)")
-            .describe("establish Basic Block Ack before the queued opening burst").within(1.019))
-        .once(on("sta1.wlan[0].mac").signal("packetSentToLower").filterPacket("has(Ieee80211RtsFrame)")
+    expectImmediateAddba(test, 1.019, "basic", [](const MatchContext& c) {
+        return c.event.packet->peekAtFront<Ieee80211AddbaResponse>()->getAMsduSupported();
+    });
+    test.once(on("sta1.wlan[0].mac").signal("packetSentToLower").filterPacket("has(Ieee80211RtsFrame)")
             .assertEvent([](const MatchContext&) {
                 return tightOpeningHcf()->getOpeningSequence().isSpecified();
             }).describe("attempt protection for a fresh aggregate").within(0.03))
@@ -138,19 +166,50 @@ Define_ProtocolTest(wifi_basic_opening_tight_txop)
             .assertEvent([](const MatchContext& c) {
                 auto data = c.event.packet->peekAtFront<Ieee80211DataHeader>();
                 auto hcf = tightOpeningHcf();
-                return data->getType() == ST_DATA_WITH_QOS && c.event.packet->getByteLength() <= 2132 &&
+                return matchesOpeningData(c, *data, BLOCK_ACK) && data->getType() == ST_DATA_WITH_QOS &&
+                    c.event.packet->getByteLength() <= 2132 &&
                     data->getSequenceNumber() == hcf->getOpeningSequence() &&
                     firstDatagramIdentification(c.event.packet) == hcf->getOpeningDatagram() &&
+                    (!hcf->par("requireAggregate").boolValue() || data->getAMsduPresent()) &&
                     (!hcf->par("dropCts").boolValue() || hcf->hasLoweredRate());
-            }).describe("send a legal opening DATA despite the tight aggregate budget").within(0.03));
-    if (tightOpeningHcf()->par("shortCts").intValue())
-        test.once(on("ap.wlan[0].mac").signal("packetReceivedFromLower").filterPacket("has(Ieee80211DataHeader)")
+            }).capture("openingRequestTree", captureOpeningRequest)
+            .capture("dataGrantEnd", [](const PacketEvent&) {
+                auto grant = tightOpeningHcf()->getVoiceGrant();
+                return cValue((grant->getStart() + grant->getLimit()).raw());
+            })
+            .describe("send an opening DATA for the selected queue head").within(0.03))
+        .once(openingTransmissionStarted().assertEvent([](const MatchContext& c) {
+            return openingTransmission(c)->getEndTime().raw() <= c.get("dataGrantEnd").intValue();
+        }).describe("the actual opening DATA PPDU ends within the grant"))
+        .once(selectedOpeningRequestAtAp()
             .assertEvent([](const MatchContext& c) {
                 auto header = c.event.packet->peekAtFront<Ieee80211DataHeader>();
-                return header->getAckPolicy() == BLOCK_ACK && !header->getAMsduPresent() &&
-                    header->getSequenceNumber() == tightOpeningHcf()->getOpeningSequence() &&
-                    firstDatagramIdentification(c.event.packet) == tightOpeningHcf()->getOpeningDatagram();
-            }).describe("the AP receives the original queue head as a protected single MSDU").within(0.001));
+                auto hcf = tightOpeningHcf();
+                return matchesOpeningData(c, *header, BLOCK_ACK) &&
+                    header->getSequenceNumber() == hcf->getOpeningSequence() &&
+                    firstDatagramIdentification(c.event.packet) == hcf->getOpeningDatagram() &&
+                    (!hcf->par("shortCts").intValue() ||
+                        (!header->getAMsduPresent() && hcf->getAdmittedDataMode() &&
+                            c.event.packet->getTag<physicallayer::Ieee80211ModeInd>()->getMode() == hcf->getAdmittedDataMode() &&
+                            (hcf->par("shortCts").intValue() != 2 || hcf->hasLoweredRate())));
+            }).capture("dataSequence", [](const PacketEvent& e) {
+                return cValue(e.packet->peekAtFront<Ieee80211DataHeader>()->getSequenceNumber().get());
+            }).capture("dataFragment", [](const PacketEvent& e) {
+                return cValue(e.packet->peekAtFront<Ieee80211DataHeader>()->getFragmentNumber());
+            }).describe("the AP receives the selected opening DATA intact").within(0.007));
+    if (tightOpeningHcf()->par("requireAggregate").boolValue()) {
+        test.once(on("sta1.wlan[0].mac").signal("packetSentToLower").filterPacket("has(Ieee80211BasicBlockAckReq)")
+            .assertEvent([](const MatchContext& c) {
+                return matchesOpeningBar(c, *c.event.packet->peekAtFront<Ieee80211BasicBlockAckReq>());
+            }).capture("openingRequestTree", captureOpeningRequest)
+            .capture("feedbackGrantEnd", [](const PacketEvent&) {
+                auto grant = tightOpeningHcf()->getVoiceGrant();
+                return cValue((grant->getStart() + grant->getLimit()).raw());
+            }).describe("the selected aggregate is solicited by a matching Basic BAR").within(0.02));
+        expectOpeningBasicBlockAck(test, apTransmissions, [](const MatchContext& c) {
+            return c.event.packet->getTag<SignalTimeInd>()->getEndTime().raw() <= c.get("feedbackGrantEnd").intValue();
+        });
+    }
     return test;
 }
 }
@@ -169,7 +228,13 @@ module TightOpeningHcf extends BlockAckLifecycleHcf
     parameters:
         bool dropCts;
         int shortCts;
+        bool requireAggregate;
         @class(::inet::protocoltest::TightOpeningHcf);
+}
+module TightOpeningPeerHcf extends BlockAckLifecycleHcf
+{
+    parameters:
+        @class(::inet::protocoltest::TightOpeningPeerHcf);
 }
 
 %inifile: test.ini
@@ -177,8 +242,10 @@ module TightOpeningHcf extends BlockAckLifecycleHcf
 *.tester.testName = "wifi_basic_opening_tight_txop"
 *.radioMedium.typename = "Ieee80211ScalarTapRadioMedium"
 *.sta1.wlan[*].mac.hcf.typename = "TightOpeningHcf"
-*.sta1.wlan[*].mac.hcf.dropCts = ${scenario=0,1,2,3} == 1
-*.sta1.wlan[*].mac.hcf.shortCts = max(0, ${scenario} - 1)
+*.ap.wlan[*].mac.hcf.typename = "TightOpeningPeerHcf"
+*.sta1.wlan[*].mac.hcf.dropCts = ${scenario=0,1,2,3,4} == 1
+*.sta1.wlan[*].mac.hcf.shortCts = ${scenario} == 2 ? 1 : (${scenario} == 3 ? 2 : 0)
+*.sta1.wlan[*].mac.hcf.requireAggregate = ${scenario} == 4
 *.sta1.numApps = 3
 *.sta1.app[0].sendInterval = 0.05ms
 *.sta1.app[0].messageLength = ${scenario} == 2 ? 10B : (${scenario} == 3 ? 100B : 1000B)
@@ -201,11 +268,11 @@ module TightOpeningHcf extends BlockAckLifecycleHcf
 *.sta2.app[1].startTime = 1.0195s
 *.sta2.app[1].stopTime = 1.0196s
 *.sta2.wlan[*].mac.hcf.rateSelection.dataFrameBitrate = 6Mbps
-**.hcf.edca.edcaf[*].txopProcedure.txopLimit = 2986us
+**.hcf.edca.edcaf[*].txopProcedure.txopLimit = ${scenario} == 4 ? 6016us : 3008us
 **.hcf.rtsPolicy.rtsThreshold = 100B
 *.sta1.wlan[*].mac.hcf.rateSelection.dataFrameBitrate = ${scenario} != 0 ? 54Mbps : 6Mbps
-*.sta1.wlan[*].mac.hcf.rateSelection.responseCtsFrameBitrate = ${scenario} >= 2 ? 24Mbps : -1bps
-*.ap.wlan[*].mac.hcf.rateSelection.responseCtsFrameBitrate = ${scenario} >= 2 ? 6Mbps : -1bps
+*.sta1.wlan[*].mac.hcf.rateSelection.responseCtsFrameBitrate = ${scenario} == 2 || ${scenario} == 3 ? 24Mbps : -1bps
+*.ap.wlan[*].mac.hcf.rateSelection.responseCtsFrameBitrate = ${scenario} == 2 || ${scenario} == 3 ? 6Mbps : -1bps
 *.sta1.wlan[*].mac.hcf.originatorAckPolicy.maxBlockAckPolicyFrameLength = 10000B
 *.sta1.wlan[*].mac.hcf.originatorMacDataService.msduAggregationPolicy.subframeNumThreshold = 2
 *.sta1.wlan[*].mac.hcf.originatorMacDataService.msduAggregationPolicy.aggregationLengthThreshold = -1

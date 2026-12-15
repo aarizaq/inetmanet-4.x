@@ -8,7 +8,7 @@ Transmit opportunity (TXOP) is a MAC feature in 802.11, which increases throughp
 for high priority data by providing contention-free channel access for a period of time.
 This showcase demonstrates frame exchanges during a TXOP.
 
-The Block Ack exchanges select the historical Basic profile with ``mac.hcf.blockAckVariant = "basic"`` on both ad hoc hosts. `IEEE Std 802.11e-2005 <https://standards.ieee.org/ieee/802.11e/3131/>`__ introduced the format in Clauses 7.2.1.7 and 7.2.1.8. `IEEE Std 802.11-2024 <https://standards.ieee.org/ieee/802.11/10548/>`__ reserves type 0 in Tables 9-36 and 9-37. Thus, IEEE Std 802.11-2024 does not support Basic. This profile preserves the existing TXOP study; its HT PHY modes and INET response rules do not establish complete historical conformance.
+The Block Ack exchanges select the historical Basic profile with ``mac.hcf.blockAckVariant = "basic"`` on both hosts. `IEEE Std 802.11e-2005 <https://standards.ieee.org/ieee/802.11e/3131/>`__ introduced the format in Clauses 7.2.1.7 and 7.2.1.8. `IEEE Std 802.11-2024 <https://standards.ieee.org/ieee/802.11/10548/>`__ reserves type 0 in Tables 9-36 and 9-37. Thus, IEEE Std 802.11-2024 does not support Basic. This profile preserves the existing TXOP study; its HT PHY modes and INET response rules do not establish complete historical conformance.
 
 | Verified with INET version: ``4.6``
 | Source files location: `inet/showcases/wireless/txop <https://github.com/inet-framework/inet/tree/master/showcases/wireless/txop>`__
@@ -53,6 +53,19 @@ four access categories:
    :width: 60%
    :align: center
 
+..
+   FIGURE RECIPE (redo via the "omnetpp-mcp-sim" skill)
+   type:     Qtenv module canvas export
+   config:   General   # ../omnetpp.ini, Qtenv with --mcp-server-address, network set up, not run
+   shows:    TxopShowcase.host1.wlan[0].mac.hcf.edca with edcaf[0..3] (Background, Best effort,
+             Video, Voice, all Idle) and collisionController
+   anchor:   the submodules of Edca.ned. If the figure and Edca.ned list different
+             submodules, capture again.
+   capture:  open_inspector graphical on the edca module, then get_canvas_image
+             module_path=TxopShowcase.host1.wlan[0].mac.hcf.edca area=module_rectangle margin=5;
+             664x314, no crop
+   stamp:    captured 2026-11-27, INET master 22df607673
+
 The default value for the :par:`txopLimit` parameter is ``-1`` for all ACs,
 meaning the 802.11 standard default values are used:
 
@@ -75,7 +88,7 @@ Our goal is to demonstrate complex frame exchange sequences during the TXOP,
 such as the transmission of QoS data frames, aggregate frames, RTS and CTS frames,
 acks, and block acks.
 
-In the example simulation, one host is configured to send video priority UDP packets
+In the example simulation, one host is configured to send voice priority UDP packets
 to the other. The host sends 1200B, 3400B, and 3500B packets. The RTS, aggregation,
 and block ack thresholds are configured appropriately so that we get the following frame exchanges
 for demonstration:
@@ -102,14 +115,11 @@ Thus, the list of all alternative frame sequences that can repeat during the TXO
    :cpp:`TxOpFs` class. Other classes include :cpp:`RtsCtsFs`, :cpp:`DataFs`,
    :cpp:`AckFs`, etc.
 
-The simulation uses the following network:
-
-.. figure:: media/network.png
-   :width: 60%
-   :align: center
-
-It contains two :ned:`AdhocHost` modules, an :ned:`Ipv4NetworkConfigurator`,
-an :ned:`Ieee80211RadioMedium` and an :ned:`IntegratedCanvasVisualizer` module.
+The simulation uses two :ned:`WirelessHost` modules. The sender associates with
+the receiver, which runs access point management and hosts the UDP sinks. The
+association supplies the peer HT capabilities required for A-MSDU transmission.
+Both hosts use 2.4 GHz mixed 802.11n, and the UDP applications start after
+the association has had time to complete.
 
 The simulation is defined in the ``General`` configuration in :download:`omnetpp.ini <../omnetpp.ini>`.
 There are two UDP applications in ``host1``, sending small (1200B) and large
@@ -152,25 +162,11 @@ The aggregation, RTS, and block ack thresholds are also set appropriately to pro
 Results
 -------
 
-The following image shows frame exchanges during a TXOP, displayed on a linear-scale
-sequence chart:
-
-.. figure:: media/elog2.png
-   :align: center
-   :width: 100%
-
-The gap between the frames is a SIFS;
-the TXOP frame exchange is preceded and followed by a much longer contention period.
-This frame exchange sequence was recorded with a 24 Mbps PHY rate. When using higher rates,
-more frames could fit in a TXOP, as the TXOP duration is independent of the PHY rate.
-
-This frame sequence is just an example. Various combinations of frames can be sent during
-a TXOP. Observe the simulation for other combinations.
-
-.. note:: The TXOP in the image is about 1.8 ms, which is longer than the 1.5 ms TXOP limit.
-          This is due to a limitation in INET's implementation: it is not checked whether
-          the last frame fits in the TXOP limit, only that its transmission can be started
-          within the limit.
+Run 0 shows both normal ACK and Basic Block Ack traffic. For example, a 3500 B
+UDP payload is carried in a QoS Data frame after RTS/CTS and receives a normal
+ACK. A QoS Data frame carrying two 1200 B UDP payloads uses the Block Ack policy.
+The sender later transmits a Block Ack Request and the receiver replies with a
+Basic Block Ack.
 
 Sources: :download:`omnetpp.ini <../omnetpp.ini>`, :download:`TxopShowcase.ned <../TxopShowcase.ned>`
 

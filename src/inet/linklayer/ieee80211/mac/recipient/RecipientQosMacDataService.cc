@@ -66,7 +66,8 @@ std::vector<Packet *> RecipientQosMacDataService::dataFrameReceived(Packet *data
     bool hadCompressedReceipt = false;
     if (agreement) {
         agreement->recordReceived(dataHeader);
-        if (agreement->getVariant() == BlockAckVariant::COMPRESSED) {
+        if (agreement->getVariant() == BlockAckVariant::COMPRESSED &&
+            dataHeader->getFragmentNumber() == 0 && !dataHeader->getMoreFragments()) {
             auto record = agreement->getBlockAckRecord();
             // A first arrival can still be inside the receipt window after reordering skipped its sequence.
             hadCompressedReceipt = dataHeader->getRetry() && record->hasCompleteReceipt(dataHeader->getSequenceNumber());
@@ -149,7 +150,7 @@ std::vector<Packet *> RecipientQosMacDataService::controlFrameReceived(Packet *c
     Enter_Method("controlFrameReceived");
     if (auto blockAckReq = dynamicPtrCast<const Ieee80211BlockAckReq>(controlHeader)) {
         BlockAckReordering::ReleasedFrames frames;
-        if (blockAckReordering) {
+        if (blockAckReordering && blockAckAgreementHandler) {
             auto basic = dynamicPtrCast<const Ieee80211BasicBlockAckReq>(blockAckReq);
             auto compressed = dynamicPtrCast<const Ieee80211CompressedBlockAckReq>(blockAckReq);
             if (!basic && !compressed)

@@ -3,7 +3,10 @@
 Tcp.dropSynData:drop -- the data of a SYN is dropped, and the client sends it again.
 
 The claim (Tcp.ned): "the data of a SYN that Fast Open does not accept is dropped, so the
-SYN-ACK acknowledges only the SYN and the client sends the data again, as Linux".
+SYN-ACK acknowledges only the SYN and the client sends the data again, as Linux ...; false: the
+data waits in the receive queue until the handshake ends (RFC 9293 section 3.10.7.2); true
+departs from that section, which queues the text of a SYN for processing later (a lowercase
+"should")".
 
 The classes: keep (false, the default), drop (true; LinuxTcp). The code: the text of a SYN that
 Fast Open does not accept waits in the receive queue, and the ACK that ends the handshake
@@ -14,8 +17,13 @@ only the queue of host2 can hold it. This test separates "drop" from "keep", wit
 host2 acknowledges the 500 bytes at once.
 
 Host under test: host2, the server, without Fast Open. Peer: host1 sends 500 bytes on its SYN,
-without a cookie. Observation: level 1, host2 acknowledges the 500 bytes only after host1
-sends them again, after its retransmission timeout of 1 s.
+without a cookie (fastopenClientNoCookieRequired). That value of the peer departs from RFC 7413,
+where a client "MUST have obtained a cookie" before it sends data on a SYN (rfc7413.txt:643-644);
+Linux does the same with the bit 0x4 of its sysctl tcp_fastopen. The test keeps the value on
+purpose (decision R11 of the TCP test repairs): host1 only makes the input, a SYN with text that
+Fast Open does not accept, and RFC 9293 lets a SYN carry text (rfc9293.txt:3326-3327).
+Observation: level 1, host2 acknowledges the 500 bytes only after host1 sends them again, after
+its retransmission timeout of 1 s.
 
 %# parameter: Tcp.dropSynData
 %# class: drop

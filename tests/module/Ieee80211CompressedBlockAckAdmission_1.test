@@ -33,11 +33,15 @@ namespace inet::ieee80211 {
 class AdmissionService : public OriginatorQosMacDataService {
   public:
     int preparations = 0;
+    int aggregatePreviews = 0;
     int commits = 0;
     int64_t allocations() const { return nextDataAllocationIndex; }
     std::unique_ptr<PreparedQosData> prepareFrame(queueing::IPacketQueue *queue, bool aggregate) override {
         preparations++;
-        return OriginatorQosMacDataService::prepareFrame(queue, aggregate);
+        auto preview = OriginatorQosMacDataService::prepareFrame(queue, aggregate);
+        if (preview && preview->aggregate)
+            aggregatePreviews++;
+        return preview;
     }
     Packet *commitPreparedFrame(PreparedQosData& preparation) override {
         auto preview = preparation.packet.get();
@@ -126,6 +130,9 @@ class AdmissionHcf : public Hcf {
     simtime_t firstDeadline;
     bool responsePending = false;
     b firstDataLength;
+    int64_t firstDataTree = -1;
+    Ptr<const Ieee80211DataHeader> firstDataHeader;
+    std::vector<uint8_t> firstDataBody;
     int failuresWanted() const { return scenario() == 7 ? 1 : scenario() == 8 ? 2 : scenario() == 9 ? 1000 : 0; }
   public:
     std::vector<int64_t> sourceIds;
@@ -137,7 +144,9 @@ class AdmissionHcf : public Hcf {
     int scopedData = 0;
     int rts = 0;
     int aggregates = 0;
-    int refusedSequences = 0;
+    int64_t retainedCandidateId = -1;
+    simtime_t budgetAfterSecondData;
+    simtime_t slowCandidateAirtime;
     int mutation = 0;
     int queueRemovals = 0;
     int aggregationEvents = 0;
@@ -248,7 +257,7 @@ class AdmissionHcf : public Hcf {
             ASSERT(service()->allocations() == 1 && service()->getNextSequenceNumber(peer, 5) == SequenceNumberCyclic(1));
             ASSERT(committed->getTag<Ieee80211DataSequenceTag>()->getAllocationIndex() == 0);
             ASSERT(lifetime()->findFrame(sourceIds.front()) == nullptr);
-            ASSERT(lifetime()->getDeadline(committed) == (scenario() == 1 ? firstDeadline : simTime() + SimTime(100, SIMTIME_MS)));
+            ASSERT(lifetime()->getDeadline(committed) == (scenario() == 1 ? firstDeadline : simTime() + SimTime(100352, SIMTIME_US)));
             ASSERT(queue()->getNumPackets() == (scenario() == 1 ? 1 : 0));
             ASSERT(queueRemovals == (scenario() == 1 ? 1 : 2));
             ASSERT(aggregationEvents == (scenario() == 1 ? 0 : 1));
@@ -267,6 +276,7 @@ class AdmissionHcf : public Hcf {
             delete removed;
             ASSERT(!service()->isPreparationValid(*preparation, simTime()));
             ASSERT(service()->commitPreparedFrame(*preparation) == nullptr);
+            ASSERT(preparation->packet.get() == preview);
             ASSERT(service()->allocations() == 0 && queue()->getNumPackets() == 1);
         }
         else if (scenario() == 4) {
@@ -277,6 +287,7 @@ class AdmissionHcf : public Hcf {
             service()->setEligibility([](const Packet *) { return true; }, [](Packet *) { return false; });
             ASSERT(!service()->isPreparationValid(*preparation, simTime()));
             ASSERT(service()->commitPreparedFrame(*preparation) == nullptr);
+            ASSERT(preparation->packet.get() == preview);
             unchanged();
         }
     }
@@ -304,13 +315,11 @@ class AdmissionHcf : public Hcf {
         Hcf::channelGranted(access);
         if (scenario() == 18 && !collided.empty()) {
             internalCollisions += collided.size();
-            ASSERT(frames()->getLength() == 1 && queue()->getNumPackets() == 1);
-            auto committed = frames()->getFrames(0);
-            auto header = committed->peekAtFront<Ieee80211DataHeader>();
-            ASSERT(!header->getAMsduPresent() && !header->getRetry());
+            ASSERT(frames()->getLength() == 0 && queue()->getNumPackets() == 1);
+            ASSERT(lifetime()->findFrame(sourceIds[0]) == nullptr);
             ASSERT(queue()->getPacket(0) == sourcePackets[1]);
             ASSERT(lifetime()->getDeadline(sourcePackets[1]) == deadlines[1]);
-            ASSERT(recovery()->dataFailures == 1 && recovery()->getRetryCount(committed, header) == 1);
+            ASSERT(recovery()->dataFailures == 1);
         }
     }
     void receiveSignal(cComponent *source, simsignal_t signal, cObject *value, cObject *details) override {
@@ -331,8 +340,9 @@ class AdmissionHcf : public Hcf {
                 unchanged();
             ASSERT(recovery()->numberedCounters() == 0);
         }
-        if (scenario() == 13 && data == 1)
-            refusedSequences++;
+        if (((scenario() == 13 && data == 1) || (scenario() == 17 && data == 2)) &&
+                queue()->getNumPackets() == 1)
+            retainedCandidateId = queue()->getPacket(0)->getId();
         Hcf::frameSequenceFinished();
         if ((scenario() >= 22 ? data >= 2 : scenario() == 18 ? scopedData > 0 : data > 0) || mutation > 0)
             rx->setContentionBlocked(true);
@@ -345,6 +355,8 @@ class AdmissionHcf : public Hcf {
                 auto protectedFrame = check_and_cast<RtsTransmitStep *>(context->getLastStep())->getProtectedFrame();
                 if (!frames()->containsFrame(protectedFrame) || protectedFrame->peekAtFront<Ieee80211DataHeader>()->getAMsduPresent())
                     throw cRuntimeError("The Basic fallback RTS must protect a numbered single MSDU");
+                if (rts == 0 && service()->aggregatePreviews == 0)
+                    throw cRuntimeError("The Basic fallback must consider an aggregate before the first RTS");
                 if (rts == 0 && (service()->allocations() != 1 || queue()->getNumPackets() != 1 || queue()->getPacket(0) != sourcePackets[1]))
                     throw cRuntimeError("The first fallback RTS must leave the second source queued");
             }
@@ -379,7 +391,15 @@ class AdmissionHcf : public Hcf {
                     modeSet->getSifsTime() + state->dataMode->getDuration(state->frame->getDataLength());
                 if (state->ackMode)
                     required += modeSet->getSifsTime() + state->ackMode->getDuration(LENGTH_ACK);
-                ASSERT(pendingRts->getDurationField() >= required);
+                auto txop = edca->getChannelOwner()->getTxopProcedure();
+                // This first nonaggregated exchange may require more time
+                // than the nominal grant. Allow the initial exchange or the
+                // remaining grant, plus whole-microsecond encoding.
+                auto limit = std::max(required, txop->getStart() + txop->getLimit() - end);
+                if (pendingRts->getDurationField() < required ||
+                        pendingRts->getDurationField() >= limit + SimTime(1, SIMTIME_US))
+                    throw cRuntimeError("RTS Duration %s is outside the planned exchange bounds %s to %s",
+                            pendingRts->getDurationField().str().c_str(), required.str().c_str(), limit.str().c_str());
             }
             if (rts == 1 && (scenario() == 10 || scenario() == 11 || scenario() == 12))
                 scheduleAt(end + SimTime(1, SIMTIME_PS), new cMessage("mutation"));
@@ -397,14 +417,24 @@ class AdmissionHcf : public Hcf {
             if (scenario() == 17 && data <= 2) {
                 ASSERT(mode->getDataMode()->getNetBitrate() == Mbps(24));
                 // Forecasts also ask for a rate. Change it after actual DATA submission.
-                if (data == 2)
+                if (data == 2) {
+                    if (queue()->getNumPackets() != 1 || queue()->getPacket(0)->getId() != sourceIds.at(2))
+                        throw cRuntimeError("Expected the third source frame to be the pending continuation");
+                    auto txop = edca->getChannelOwner()->getTxopProcedure();
+                    budgetAfterSecondData = txop->getStart() + txop->getLimit() - end;
+                    auto length = queue()->getPacket(0)->getDataLength();
+                    slowCandidateAirtime = modeSet->getSifsTime() + modeSet->getMode(Mbps(6))->getDuration(length);
                     control()->slowAfterSecondData = true;
+                }
             }
             if (scenario() == 15 && ordinary->getAMsduPresent())
                 throw cRuntimeError("The alternating-rate Basic fallback must send one MSDU");
-            if (scenario() == 15 && data == 1 &&
-                packet->peekDataAt<ByteCountChunk>(ordinary->getChunkLength(), firstPayload->getChunkLength())->getChunkId() != firstPayload->getChunkId())
-                throw cRuntimeError("The first Basic fallback DATA must carry the original first MSDU payload");
+            if (data == 1 && (scenario() == 6 || scenario() == 15 || scenario() == 19 || scenario() == 20)) {
+                if (service()->aggregatePreviews == 0 || ordinary->getAMsduPresent())
+                    throw cRuntimeError("Opening admission must consider an aggregate and fall back to a single MSDU");
+                if (packet->peekDataAt<ByteCountChunk>(ordinary->getChunkLength(), firstPayload->getChunkLength())->getChunkId() != firstPayload->getChunkId())
+                    throw cRuntimeError("The first fallback DATA must carry the original first MSDU payload");
+            }
             if (scenario() != 15 && scenario() != 16 && ordinary->getTid() == 5 && !ordinary->getReceiverAddress().isMulticast()) {
                 auto state = context->getQoSContext()->preparedData.get();
                 ASSERT(state && frames()->containsFrame(packet) && state->dataMode == mode);
@@ -421,18 +451,35 @@ class AdmissionHcf : public Hcf {
                         ASSERT(time && time->getPacketTotalTimes(0) == ordinaryQueueTime && queuePulls == 1);
                 }
             }
-            if (scenario() == 20)
-                ASSERT(ordinary->getAckPolicy() == NORMAL_ACK && ordinary->getDurationField() >= modeSet->getSifsTime() +
-                    rateSelection->computeResponseAckFrameMode(packet, ordinary, ResponseQueryRole::PREDICT)->getDuration(LENGTH_ACK));
+            if (scenario() == 20) {
+                auto required = modeSet->getSifsTime() +
+                    rateSelection->computeResponseAckFrameMode(packet, ordinary, ResponseQueryRole::PREDICT)->getDuration(LENGTH_ACK);
+                auto txop = edca->getChannelOwner()->getTxopProcedure();
+                auto limit = std::max(required, txop->getStart() + txop->getLimit() - end);
+                if (ordinary->getAckPolicy() != NORMAL_ACK || ordinary->getDurationField() < required ||
+                        ordinary->getDurationField() >= limit + SimTime(1, SIMTIME_US))
+                    throw cRuntimeError("Normal Ack DATA does not reserve feedback within its TXOP");
+            }
             if (scenario() >= 22 && data == 2) {
-                ASSERT(ordinary->getRetry());
-                ASSERT(packet->getDataLength() == firstDataLength);
+                auto offset = ordinary->getChunkLength();
+                if (!ordinary->getRetry() || packet->getDataLength() != firstDataLength || packet->getTreeId() != firstDataTree ||
+                        ordinary->getTid() != firstDataHeader->getTid() ||
+                        ordinary->getReceiverAddress() != firstDataHeader->getReceiverAddress() ||
+                        ordinary->getSequenceNumber() != firstDataHeader->getSequenceNumber() ||
+                        ordinary->getFragmentNumber() != firstDataHeader->getFragmentNumber() ||
+                        packet->peekDataAt<BytesChunk>(offset, packet->getDataLength() - offset - B(4))->getBytes() != firstDataBody)
+                    throw cRuntimeError("The reattempt did not preserve the first transmitted MPDU");
                 ASSERT(mode->getDuration(packet->getDataLength()) > SimTime(1, SIMTIME_MS));
                 ASSERT(ordinary->getAMsduPresent() == (scenario() == 23));
             }
             if (scenario() >= 22 && data == 1) {
                 firstDataLength = packet->getDataLength();
-                ASSERT(!ordinary->getRetry());
+                firstDataTree = packet->getTreeId();
+                firstDataHeader = ordinary;
+                auto offset = ordinary->getChunkLength();
+                firstDataBody = packet->peekDataAt<BytesChunk>(offset, firstDataLength - offset - B(4))->getBytes();
+                if (ordinary->getRetry())
+                    throw cRuntimeError("The first DATA attempt must clear Retry");
                 return true; // No ACK forces a retry of the same committed MPDU.
             }
             if (ordinary->getAckPolicy() == NORMAL_ACK) {
@@ -572,8 +619,10 @@ class AdmissionTest : public cSimpleModule {
             else {
                 ASSERT(hcf->data > 0);
                 if (scenario == 6 || scenario == 19 || scenario == 20) {
+                    if ((scenario == 19 || scenario == 20) && hcf->rts != 1)
+                        throw cRuntimeError("The protected admission scenario must send its RTS");
                     ASSERT(hcf->data == 1 && hcf->aggregates == 0 && hcf->queriesAtData.front() == 1);
-                    ASSERT(hcf->queue()->getNumPackets() == 1 && hcf->service()->allocations() == 1);
+                    ASSERT(hcf->queue()->getPacket(0) == hcf->sourcePackets[1]);
                     ASSERT(hcf->lifetime()->getDeadline(hcf->queue()->getPacket(0)) == hcf->deadlines[1]);
                 }
                 if (scenario == 7 || scenario == 8) {
@@ -588,7 +637,9 @@ class AdmissionTest : public cSimpleModule {
                 if (scenario == 11)
                     ASSERT(hcf->queriesAtData.front() == 1 && hcf->mutation == 1);
                 if (scenario == 13) {
-                    ASSERT(hcf->data == 1 && hcf->refusedSequences == 1);
+                    if (hcf->data != 1 || hcf->retainedCandidateId != hcf->sourceIds.at(1) ||
+                            hcf->queue()->getNumPackets() != 1 || hcf->service()->allocations() != 1)
+                        throw cRuntimeError("The out-of-budget continuation must remain queued without an allocation");
                     ASSERT(hcf->queue()->getNumPackets() == 1 && hcf->service()->allocations() == 1);
                     ASSERT(hcf->queue()->getPacket(0) == hcf->sourcePackets[1]);
                     ASSERT(hcf->lifetime()->getDeadline(hcf->queue()->getPacket(0)) == hcf->deadlines[1]);
@@ -602,6 +653,11 @@ class AdmissionTest : public cSimpleModule {
                 if (scenario == 16)
                     ASSERT(hcf->service()->preparations == 0);
                 if (scenario == 17) {
+                    if (hcf->data != 2 || hcf->retainedCandidateId != hcf->sourceIds.at(2) ||
+                            hcf->slowCandidateAirtime <= hcf->budgetAfterSecondData ||
+                            hcf->queue()->getNumPackets() != 1 || hcf->service()->allocations() != 2)
+                        throw cRuntimeError("The third source must remain queued after the rate drops: budget %s, required %s",
+                            hcf->budgetAfterSecondData.str().c_str(), hcf->slowCandidateAirtime.str().c_str());
                     ASSERT(hcf->data == 2 && hcf->aggregates == 0);
                     ASSERT(hcf->queue()->getNumPackets() == 1 && hcf->service()->allocations() == 2);
                     ASSERT(hcf->queue()->getPacket(0) == hcf->sourcePackets[2]);
@@ -609,8 +665,7 @@ class AdmissionTest : public cSimpleModule {
                 }
                 if (scenario == 18) {
                     ASSERT(hcf->internalCollisions == 1 && hcf->scopedData == 1 && hcf->aggregates == 0);
-                    ASSERT(hcf->queue()->getNumPackets() == 1);
-                    ASSERT(hcf->lifetime()->getDeadline(hcf->queue()->getPacket(0)) == hcf->deadlines[1]);
+                    ASSERT(hcf->queue()->isEmpty());
                 }
                 if (scenario == 21) {
                     ASSERT(hcf->data == 1 && hcf->scopedData == 0 && hcf->service()->commits == 0);
@@ -673,12 +728,13 @@ record-scalar-results = false
 *.host.wlan[*].mac.hcf.originatorAckPolicy.blockAckReqThreshold = 5
 *.host.wlan[*].mac.hcf.originatorMacDataService.msduAggregationPolicy.maxAMsduSize = 1600
 *.host.wlan[*].mac.hcf.originatorMacDataService.msduAggregationPolicy.subframeNumThreshold = 2
-*.host.wlan[*].mac.hcf.edca.edcaf[*].recoveryProcedure.shortRetryLimit = 1
+# Runs 22 and 23 exercise one failed DATA attempt followed by its retry.
+*.host.wlan[*].mac.hcf.edca.edcaf[*].recoveryProcedure.shortRetryLimit = ${scenario} >= 22 ? 2 : 1
 *.host.wlan[*].mac.hcf.edca.edcaf[*].cwMin = ${scenario} == 18 ? 0 : -1
 *.host.wlan[*].mac.hcf.edca.edcaf[*].cwMax = ${scenario} == 18 ? 0 : -1
 *.host.wlan[*].mac.hcf.edca.edcaf[*].aifsn = ${scenario} == 18 ? 2 : -1
-*.host.wlan[*].mac.hcf.edca.edcaf[*].msduLifetime = ${scenario} == 9 ? 250us : 100ms
-*.host.wlan[*].mac.hcf.edca.edcaf[*].txopProcedure.txopLimit = ${scenario} == 14 ? 0s : 1ms
+*.host.wlan[*].mac.hcf.edca.edcaf[*].msduLifetime = ${scenario} == 9 ? 1024us : 100352us
+*.host.wlan[*].mac.hcf.edca.edcaf[*].txopProcedure.txopLimit = ${scenario} == 14 ? 0s : 992us
 *.host.wlan[*].mac.hcf.edca.edcaf[*].txopProcedure.protectionMechanism = ${scenario} == 13 || ${scenario} == 17 || ${scenario} == 19 || ${scenario} == 20 || ${scenario} == 21 ? "multiple" : "single"
 *.host.wlan[*].mac.hcf.rtsPolicy.rtsThreshold = 500B
 **.mobility.initFromDisplayString = false

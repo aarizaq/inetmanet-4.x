@@ -14,6 +14,10 @@ Require a queued successor without ADDBA, BAR, or BA. Check profile and capabili
 #include "inet/linklayer/ieee80211/mac/coordinationfunction/Hcf.h"
 #include "inet/linklayer/ieee80211/mib/Ieee80211Mib.h"
 #include "inet/queueing/contract/IPacketQueue.h"
+#include "inet/applications/base/ApplicationPacket_m.h"
+#include "inet/physicallayer/wireless/common/contract/packetlevel/ITransmission.h"
+#include "inet/physicallayer/wireless/ieee80211/packetlevel/Ieee80211Radio.h"
+#include <set>
 
 namespace inet::ieee80211 {
 class MigrationHcf : public Hcf {
@@ -55,10 +59,32 @@ Define_Module(MigrationHcf);
 class MigrationTest : public cSimpleModule, public cListener {
     int received = 0;
     int bytes = 0;
+    std::set<int> deliveredSequences;
+    int observedNormalData = 0;
   protected:
     void initialize() override { scheduleAt(SimTime(1, SIMTIME_MS), new cMessage("subscribe")); }
-    void receiveSignal(cComponent *, simsignal_t, cObject *value, cObject *) override {
+    void receiveSignal(cComponent *, simsignal_t signal, cObject *value, cObject *) override {
+        if (signal == transmissionStartedSignal) {
+            auto transmission = check_and_cast<const physicallayer::ITransmission *>(value);
+            auto packet = transmission->getPacket();
+            auto phyHeader = physicallayer::Ieee80211Radio::peekIeee80211PhyHeaderAtFront(packet);
+            auto header = packet->peekAt<Ieee80211MacHeader>(phyHeader->getChunkLength());
+            if (dynamicPtrCast<const Ieee80211ActionFrame>(header) || header->getType() == ST_BLOCKACK_REQ || header->getType() == ST_BLOCKACK)
+                throw cRuntimeError("A fallback configuration emitted a Block Ack setup or feedback frame");
+            auto data = dynamicPtrCast<const Ieee80211DataHeader>(header);
+            if (data && header->getType() == ST_DATA_WITH_QOS) {
+                if (data->getAckPolicy() != NORMAL_ACK)
+                    throw cRuntimeError("The actual fallback QoS DATA did not use Normal Ack");
+                observedNormalData++;
+            }
+            return;
+        }
         auto packet = check_and_cast<Packet *>(value);
+        auto payload = packet->peekAtFront<ApplicationPacket>();
+        ASSERT(payload->getChunkLength() == B(700));
+        ASSERT(payload->getSequenceNumber() >= 0 && payload->getSequenceNumber() < 12);
+        if (!deliveredSequences.insert(payload->getSequenceNumber()).second)
+            throw cRuntimeError("The fallback delivered the same application payload twice");
         received++;
         bytes += packet->getByteLength();
     }
@@ -66,11 +92,14 @@ class MigrationTest : public cSimpleModule, public cListener {
         if (message->isName("subscribe")) {
             delete message;
             getModuleByPath("^.host2.app[0]")->subscribe(packetReceivedSignal, this);
+            for (const char *path : {"^.host1.wlan[0].radio", "^.host2.wlan[0].radio"})
+                getModuleByPath(path)->subscribe(transmissionStartedSignal, this);
             scheduleAt(SimTime(99, SIMTIME_MS), new cMessage("verify"));
             return;
         }
         delete message;
-        ASSERT(received == 12 && bytes == 8400);
+        if (received != 12 || bytes != 8400 || deliveredSequences.size() != 12 || observedNormalData < 12)
+            throw cRuntimeError("The Normal Ack migration workload did not transmit and deliver all selected packets");
         for (const char *path : {"^.host1.wlan[0].mac.hcf", "^.host2.wlan[0].mac.hcf"}) {
             auto hcf = check_and_cast<MigrationHcf *>(getModuleByPath(path));
             ASSERT(hcf->compressed() && hcf->clean());
@@ -79,6 +108,9 @@ class MigrationTest : public cSimpleModule, public cListener {
                 ASSERT(hcf->normalData >= 12 && hcf->queuedSuccessor);
         }
         ASSERT(check_and_cast<MigrationHcf *>(getModuleByPath("^.host1.wlan[0].mac.hcf"))->normalData >= 12);
+        std::cout << "Policy debug diagnostics compiled: "
+                  << (omnetpp::defaultCompiletimeLogPredicate(omnetpp::LOGLEVEL_DEBUG, COMPILETIME_LOGLEVEL) ? "yes" : "no")
+                  << "\n";
         std::cout << "Compressed default migration assertions passed.\n";
         endSimulation();
     }
@@ -110,6 +142,7 @@ sim-time-limit = 100ms
 seed-set = 0
 cmdenv-express-mode = false
 cmdenv-event-banners = false
+cmdenv-log-prefix = "[%M] "
 **.mac.hcf.originatorBlockAckAgreementPolicy.cmdenv-log-level = debug
 **.mac.hcf.cmdenv-log-level = info
 **.cmdenv-log-level = off
@@ -159,21 +192,34 @@ from pathlib import Path
 import re
 
 text = Path("test.out").read_text()
-runs = re.split(r"Preparing for running configuration General, run #\d+\.\.\.", text)[1:]
-assert len(runs) == 6, len(runs)
+runs = re.split(r"Preparing for running configuration General, run #(\d+)\.\.\.", text)[1:]
+assert runs[::2] == [str(i) for i in range(6)], runs[::2]
 warning = "Compressed Block Ack has no usable local HT support"
-profile = "Block Ack profile: compressed"
-for run in runs:
-    ht = '$opMode="n(mixed-2.4Ghz)"' in run
-    supported = "$supported=true" in run
+profile = "Block Ack profile: "
+expected = {(mode, support) for mode in ("g(mixed)", "a", "n(mixed-2.4Ghz)")
+            for support in ("true", "false")}
+for run in runs[1::2]:
+    scenario = re.search(r'^Scenario: \$opMode="([^"]+)", \$supported=(true|false),', run, re.M)
+    assert scenario is not None, run
+    mode, support = scenario.groups()
+    expected.remove((mode, support))
+    ht = mode == "n(mixed-2.4Ghz)"
+    supported = support == "true"
+    debug_diagnostics, = re.findall(r"^Policy debug diagnostics compiled: (yes|no)$", run, re.M)
     assert "Compressed default migration assertions passed." in run
     assert run.count(profile) == (2 if supported else 0), run
+    assert run.count(profile + "compressed") == (2 if supported else 0), run
     assert run.count(warning) == (2 if supported and not ht else 0), run
-    if supported:
+    for host in ("host1", "host2"):
+        prefix = rf"\[MigrationNetwork\.{host}\.wlan\[0\]\.mac\.hcf\] [^\n]*"
+        assert len(re.findall(prefix + re.escape(profile + "compressed"), run)) == int(supported), run
+        assert len(re.findall(prefix + re.escape(warning), run)) == int(supported and not ht), run
+    if supported and debug_diagnostics == "yes":
         reason = "peer HT state is absent" if ht else "local HT state is absent"
         assert f"Compressed Block Ack setup refused: {reason}; DATA uses Normal Ack." in run, run
     else:
         assert "Compressed Block Ack setup refused:" not in run, run
+assert not expected, expected
 print("Compressed default migration diagnostics passed.")
 
 %contains: stdout
