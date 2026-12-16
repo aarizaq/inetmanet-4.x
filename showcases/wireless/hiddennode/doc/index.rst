@@ -71,7 +71,7 @@ which is able to receive the transmissions of both hosts.
    :align: center
 
 The RTS/CTS mechanism can be enabled or disabled by setting the
-:par:`rtsThreshold` parameter in the ``mac`` submodule of hosts. The
+:par:`rtsThreshold` parameter of the ``rtsPolicy`` submodule in ``mac.dcf`` of the hosts. The
 RTS/CTS mechanism is used for transmitting frames whose size exceeds the
 threshold.
 
@@ -104,8 +104,8 @@ transmission is over. As neither packet can be received correctly by
 Host B (and thus they are not ACKed), Hosts A and C retry transmitting
 the same packet multiple times after the backoff period. The
 retransmitted packets also collide, because the packets are long
-compared to the backoff period. Finally, Host C manages to send its
-packet without interference.
+compared to the backoff period. Eventually, one of the hosts manages to
+send its packet without interference.
 
 .. video:: media/WallOnRtsOff2.mp4
    :width: 560
@@ -119,7 +119,7 @@ Here is what a collision looks like in the log:
    :width: 60%
    :align: center
 
-The number of packets received by Host B (RTS/CTS off): **1470**
+The number of packets received by Host B (RTS/CTS off): **1425**
 
 RTS/CTS enabled
 ~~~~~~~~~~~~~~~

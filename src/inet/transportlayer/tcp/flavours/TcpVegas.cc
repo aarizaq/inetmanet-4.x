@@ -92,14 +92,18 @@ void TcpVegas::processRexmitTimer(TcpEventCode& event)
         return;
 
     recalculateSlowStartThreshold();
-    // Vegas: when rtx timeout: cwnd = 2*smss, instead of 1*smss (Reno)
-    state->snd_cwnd = 2 * state->snd_mss;
+    // The timeout of Reno: "Vegas uses exactly the same coarse-grain mechanism as Reno" (Vegas paper
+    // p. 17, also p. 5), and slow start sends "only one segment when starting or restarting after a
+    // loss" (p. 10). RFC 5681: "upon a timeout cwnd MUST be set to no more than the loss window, LW,
+    // which equals 1 full-sized segment" (rfc5681.txt:403-405).
+    state->snd_cwnd = state->snd_mss;
 
     conn->emit(cwndSignal, state->snd_cwnd);
     EV_DETAIL << "RXT Timeout in Vegas: resetting cwnd to " << state->snd_cwnd << "\n"
               << ", ssthresh=" << state->ssthresh << "\n";
 
     state->v_cwnd_changed = simTime(); // Save time when cwnd changes due to rtx
+    state->recoveryCwnd = 0; // a timeout ends the fast recovery
 
     state->afterRto = true;
 
@@ -109,6 +113,20 @@ void TcpVegas::processRexmitTimer(TcpEventCode& event)
 void TcpVegas::receivedAckForUnackedData(uint32_t firstSeqAcked)
 {
     TcpAlgorithmBase::receivedAckForUnackedData(firstSeqAcked);
+
+    // The end of a fast recovery: "When the next ACK arrives that acknowledges previously
+    // unacknowledged data, a TCP MUST set cwnd to ssthresh" (RFC 5681 step 6,
+    // rfc5681.txt:525-527); in the Reno of the Vegas paper, "When a nonduplicate ACK is received,
+    // the congestion window is reset to half the value it had when losses occurred" (p. 20).
+    // After a retransmission without a decrease (p. 5), only the inflation goes.
+    if (state->recoveryCwnd != 0) {
+        if (state->snd_cwnd > state->recoveryCwnd) {
+            state->snd_cwnd = state->recoveryCwnd;
+            conn->emit(cwndSignal, state->snd_cwnd);
+            EV_DETAIL << "Vegas: end of the fast recovery, cwnd deflated to " << state->snd_cwnd << "\n";
+        }
+        state->recoveryCwnd = 0;
+    }
 
     const TcpSegmentTransmitInfoList::Item *found = state->sentInfo.get(firstSeqAcked);
     if (found) {
@@ -128,7 +146,20 @@ void TcpVegas::receivedAckForUnackedData(uint32_t firstSeqAcked)
         // Once per RTT
         if (seqGreater(state->snd_una, state->v_begseq)) {
             simtime_t newRTT;
-            if (state->v_cntRTT > 0) {
+            // In slow start, Vegas compares the rates of a fixed window (Vegas paper p. 12) by the RTT of
+            // the distinguished segment, the first segment sent in the round trip (p. 7): the mean of the
+            // ACKs of the round trip would measure the segments of the round trip of growth before it, and
+            // the queue that their burst passes.
+            const TcpSegmentTransmitInfoList::Item *distinguished = state->snd_cwnd < state->ssthresh ? state->sentInfo.get(state->v_begseq) : nullptr;
+            if (distinguished && distinguished->getTransmitCount() == 1) {
+                newRTT = currentTime - distinguished->getFirstSentTime();
+                // "Diff is positive or zero by definition, since Actual > Expected implies that we need
+                // to change BaseRTT to the latest sampled RTT" (p. 7)
+                if (newRTT < state->v_baseRTT)
+                    state->v_baseRTT = newRTT;
+                EV_DETAIL << "Vegas: newRTT of the distinguished segment: " << newRTT << "\n";
+            }
+            else if (state->v_cntRTT > 0) {
                 newRTT = state->v_sumRTT / state->v_cntRTT;
                 EV_DETAIL << "Vegas: newRTT (state->v_sumRTT / state->v_cntRTT) calculated: " << state->v_sumRTT / state->v_cntRTT << "\n";
             }
@@ -241,6 +272,14 @@ void TcpVegas::receivedAckForUnackedData(uint32_t firstSeqAcked)
             state->snd_cwnd += state->v_incr;
             if (state->snd_cwnd < 2 * state->snd_mss)
                 state->snd_cwnd = 2 * state->snd_mss;
+            // Vegas stays in its linear mode: after slow start it "changes from slow-start mode to linear
+            // increase/decrease mode" (Vegas paper p. 12), where it grows only "when Diff < alpha" (p. 7).
+            // ssthresh follows the decrease, as Linux (tcp_vegas.c:264-266), so cwnd does not fall below
+            // it and take up slow start again.
+            if (state->snd_cwnd < state->ssthresh) {
+                state->ssthresh = state->snd_cwnd;
+                conn->emitSsthresh(state->ssthresh);
+            }
 
             conn->emit(cwndSignal, state->snd_cwnd);
             EV_DETAIL << "Vegas: decr cwnd linearly, to " << state->snd_cwnd << "\n";
@@ -317,7 +356,6 @@ void TcpVegas::receivedDuplicateAck()
 
     // rtx if Vegas timeout || 3 dupacks
     if (expired || state->dupacks == state->dupthresh) {
-        uint32_t win = std::min(state->snd_cwnd, state->snd_wnd);
         state->v_worried = std::min((uint32_t)2 * state->snd_mss, state->snd_nxt - state->snd_una);
 
         if (found) {
@@ -326,17 +364,18 @@ void TcpVegas::receivedDuplicateAck()
             else
                 state->v_rtt_timeout += (state->v_rtt_timeout / 8.0);
 
-            // Vegas reduces cwnd if retransmitted segment rtx. was sent after last cwnd reduction
+            // Vegas "only decreases the congestion window if the retransmitted segment was previously
+            // sent after the last decrease" (Vegas paper p. 5)
             if (state->v_cwnd_changed < tSent) {
-                win = win / state->snd_mss;
-                if (win <= 3)
-                    win = 2;
-                else if (num_transmits > 1)
-                    win = win / 2; // win <<= 1
-                else
-                    win -= win / 4; // win -= (win >>2)
-
-                state->snd_cwnd = win * state->snd_mss + 3 * state->snd_mss;
+                // The decrease is Reno's: Vegas extends the retransmission of Reno (p. 4) and names no
+                // amount of its own; Reno sets the threshold "to half the value that the congestion
+                // window had before the losses" (p. 20). RFC 5681: ssthresh = max(FlightSize / 2,
+                // 2*SMSS), without the data of Limited Transmit, and cwnd = ssthresh + 3*SMSS
+                // (rfc5681.txt:379, 483-489).
+                state->ssthresh = calculateSsthreshForFastRecovery();
+                conn->emitSsthresh(state->ssthresh);
+                state->snd_cwnd = state->ssthresh + 3 * state->snd_mss;
+                state->recoveryCwnd = state->ssthresh; // step 6 sets cwnd to it
                 state->v_cwnd_changed = currentTime;
 
                 conn->emit(cwndSignal, state->snd_cwnd);
@@ -352,8 +391,11 @@ void TcpVegas::receivedDuplicateAck()
         if (found && num_transmits == 1)
             state->dupacks = state->dupthresh;
     }
-    // else if dupacks > duphtresh, cwnd+1
+    // else if dupacks > duphtresh, cwnd+1: the inflation of RFC 5681 step 4 (rfc5681.txt:493-496),
+    // which the first ACK of new data takes back
     else if (state->dupacks > state->dupthresh) {
+        if (state->recoveryCwnd == 0)
+            state->recoveryCwnd = state->snd_cwnd;
         state->snd_cwnd += state->snd_mss;
         conn->emit(cwndSignal, state->snd_cwnd);
     }

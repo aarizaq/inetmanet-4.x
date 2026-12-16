@@ -86,7 +86,7 @@ The Instruments
 We would like the following statistics to be displayed using instrument figures:
 
 -  Application level throughput should be displayed by a ``gauge`` figure,
-   where throughput is averaged over 0.1s or 100 packets;
+   where throughput is averaged over 0.1s;
 -  Wifi bit rate determined by automatic rate control should be displayed by a
    ``linearGauge`` figure and a ``plot`` figure;
 -  Packet error rate at the client, estimated at the physical layer from signal-to-noise
@@ -113,7 +113,7 @@ Instrument figures visualize statistics derived from OMNeT++ signals,
 emitted by modules in the network. The ``source`` attribute of
 ``@statistic[throughput]`` declares that the ``client.app[0]`` module's
 ``packetReceived`` signal should be taken (it emits the packet object),
-and the ``throughput()`` result filter should be applied and divided by
+and the ``liveThroughput()`` result filter should be applied and divided by
 1000000 to get the throughput in Mbps.
 Further two attributes, ``record`` and ``targetFigure`` specify that the
 resulting values should be sent to the ``throughputGauge`` instrument
@@ -193,9 +193,6 @@ progress accurately.
 As the rate control changes the wifi bit rate, the application level
 throughput changes accordingly. The packet error rate fluctuates as the
 rate control switches between higher and lower bit rates back and forth.
-The following picture (a zoomed in view of the ``plot1`` figure) clearly
-shows these fluctuations. It also shows packet error rate as a function
-of distance (due to constant speed).
 
 Sources: :download:`omnetpp.ini <../omnetpp.ini>`, :download:`InstrumentShowcase.ned <../InstrumentShowcase.ned>`
 

@@ -334,7 +334,7 @@ moved out of range of ``destination``. The ping packet gets to
 ``node6``, but can't get to ``destination`` (``node6`` tries to transmit
 the packet a few times, but it doesn't get an ACK). So ``node6``
 broadcasts an ``AodvRerr`` message, indicating that the link no longer
-works. When the RERR gets back to ``node1``, it initiates route discovery
+works. When the RERR gets back to ``source``, it initiates route discovery
 by broadcasting an RREQ message. When a new route is discovered
 (``source``->``node1``->``destination``), the ping traffic can continue.
 
@@ -352,7 +352,7 @@ configuration in :download:`omnetpp.ini <../omnetpp.ini>`. Just like
 the AODV configuration, this one uses the
 ``ManetprotocolsShowcaseB`` network. The mobility settings are
 also the same as in the AODV simulation. The ping app in ``source`` will
-send a ping request every second.
+send a ping request every 0.5 seconds.
 
 The DSDV protocol is implemented in the :ned:`Dsdv` module. The routing
 protocol type in all hosts is set to :ned:`Dsdv`:
@@ -409,7 +409,7 @@ GPSR
 
 The example simulation featuring GPSR is defined in the ``Gpsr``
 configuration in :download:`omnetpp.ini <../omnetpp.ini>`. It uses the
-``ManetRoutingProtocolsShowcaseA`` network. The network looks like the
+``ManetprotocolsShowcaseA`` network. The network looks like the
 following:
 
 .. figure:: media/networkB.png
