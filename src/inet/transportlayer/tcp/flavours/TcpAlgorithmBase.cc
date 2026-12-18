@@ -27,7 +27,8 @@ namespace tcp {
 #define TCP_PINGPONG_THRESH    1
 
 #define TLP_MAX_ACK_DELAY      0.2   // 200ms: RFC 8985 TLP.max_ack_delay, as Linux (TCP_RTO_MIN)
-#define TLP_MIN_TIMEOUT        0.002 // 2ms: Linux TCP_TIMEOUT_MIN, the PTO margin when more than one segment is in flight
+#define TLP_INITIAL_PTO        1.0   // 1s: RFC 8985 section 7.2, the PTO without an SRTT (rfc8985.txt:955-957), as Linux (TCP_TIMEOUT_INIT)
+#define TLP_MIN_TIMEOUT        0.002 // 2ms: Linux TCP_TIMEOUT_MIN, the PTO margin when more than one segment is in flight (tlpRule "linux")
 
 std::string TcpAlgorithmBaseStateVariables::str() const
 {
@@ -322,26 +323,28 @@ void TcpAlgorithmBase::processTimer(cMessage *timer, TcpEventCode& event)
 
 void TcpAlgorithmBase::schedulePto()
 {
-    // RFC 8985 section 7.2: not in a fast recovery or in an RTO recovery, not with
-    // SACKed data, and not with a probe outstanding (Linux sends no second probe).
+    // RFC 8985 section 7.2: not in a fast recovery or in an RTO recovery, not with a
+    // SACKed segment, and not with a probe outstanding (Linux sends no second probe).
     if (!state->tlpEnabled || !state->sack_enabled || state->lossRecovery
             || (state->rtoRecoveryPoint != 0 && seqLess(state->snd_una, state->rtoRecoveryPoint))
-            || state->sackedBytes != 0 || state->tlpHighSeq != 0
+            || hasSackedSegment() || state->tlpHighSeq != 0
             || state->snd_una == state->snd_max)
         return;
 
-    // TLP_calc_PTO(): 2*SRTT, plus the delayed ACK of the peer when one segment is
-    // in flight; without an RTT sample, the RTO. Never later than the RTO.
+    // TLP_calc_PTO() (rfc8985.txt:971-980): 2*SRTT, plus the delayed ACK of the peer when
+    // one segment is in flight; without an RTT sample, 1 s. Never later than the RTO.
+    // Linux adds 2 ms when more than one segment is in flight (TCP_TIMEOUT_MIN_US,
+    // tcp_output.c:3129-3130), and so does tlpRule "linux"; RFC 8985 adds nothing then.
     simtime_t pto;
     if (state->srtt > 0) {
         pto = state->srtt * 2;
         if (state->snd_max - state->snd_una <= state->snd_mss)
             pto += TLP_MAX_ACK_DELAY;
-        else
-            pto += TLP_MIN_TIMEOUT; // the probe must not come between the ACKs of one flight
+        else if (state->linuxTlpRule)
+            pto += TLP_MIN_TIMEOUT;
     }
     else
-        pto = state->rexmit_timeout;
+        pto = TLP_INITIAL_PTO;
     if (rexmitTimer->isScheduled()) {
         simtime_t rtoRemaining = rexmitTimer->getArrivalTime() - simTime();
         if (rtoRemaining < pto)
@@ -355,6 +358,15 @@ void TcpAlgorithmBase::schedulePto()
     EV_DETAIL << "TLP: probe timeout armed for " << pto << "s\n";
 }
 
+bool TcpAlgorithmBase::hasSackedSegment() const
+{
+    // "segments have been SACKed (i.e., RACK.segs_sacked is not zero)" (rfc8985.txt:933-942),
+    // the "total number of segments selectively acknowledged" (rfc8985.txt:554-556). Without
+    // SACKed bytes no segment is SACKed, so only then the queue is walked.
+    auto rexmitQueue = conn->getRexmitQueue();
+    return state->sackedBytes != 0 && rexmitQueue != nullptr && rexmitQueue->getNumOfSackedSegments() != 0;
+}
+
 void TcpAlgorithmBase::processPtoTimer(TcpEventCode& event)
 {
     // RFC 8985 section 7.3, Linux tcp_send_loss_probe(): no ACK came for the tail
@@ -364,12 +376,26 @@ void TcpAlgorithmBase::processPtoTimer(TcpEventCode& event)
     if (!state->tlpEnabled || state->tlpHighSeq != 0 || state->lossRecovery
             || state->snd_una == state->snd_max)
         return;
-    if (conn->sendTlpProbe()) {
+    // Condition 2 of section 7.3: the sender "has obtained an RTT measurement since the
+    // last loss probe transmission or the start of the connection", else it "MUST skip
+    // sending a loss probe" (rfc8985.txt:995-1003), so that the probes do not keep the
+    // RTT samples away. Linux has no such check (tcp_send_loss_probe(),
+    // tcp_output.c:3169-3228), nor has tlpRule "linux"; Linux takes its first sample
+    // from the handshake.
+    if (!state->tlpRttMeasured && !state->linuxTlpRule)
+        EV_INFO << "TLP: no RTT sample since the last probe or the start of the connection, no probe\n";
+    else if (conn->sendTlpProbe()) {
         state->tlpHighSeq = state->snd_max;
-        // the probe takes the place of the RTO: restart the RTO from now
-        cancelTimer(rexmitTimer);
-        conn->scheduleAfter(state->rexmit_timeout, rexmitTimer);
+        state->tlpRttMeasured = false;
     }
+    else if (state->linuxTlpRule)
+        return; // without a probe the RTO keeps its time, as Linux tcp_rearm_rto() (tcp_input.c:3540-3548)
+    // "After attempting to send a loss probe, regardless of whether a loss probe was sent,
+    // the sender MUST re-arm the RTO timer" (rfc8985.txt:1037-1039), to now + RTO
+    // (rfc8985.txt:1064-1065): the probe, or the probe that it skips, takes the place of
+    // the RTO
+    cancelTimer(rexmitTimer);
+    conn->scheduleAfter(state->rexmit_timeout, rexmitTimer);
 }
 
 void TcpAlgorithmBase::processTlpAck(const TcpHeader *tcpHeader, uint32_t payloadLength)
@@ -526,7 +552,7 @@ void TcpAlgorithmBase::processPersistTimer(TcpEventCode& event)
 
     // sending persist probe
     conn->sendProbe();
-    state->zeroWindowProbesSent++;
+    state->unansweredProbes++;
 }
 
 void TcpAlgorithmBase::processDelayedAckTimer(TcpEventCode& event)
@@ -653,6 +679,8 @@ void TcpAlgorithmBase::updateRttEstimate(simtime_t newRTT)
         srtt += g * err;
         rttvar += g * (fabs(err) - rttvar);
     }
+    // RFC 8985 section 7.3, condition 2: this sample allows the next loss probe
+    state->tlpRttMeasured = true;
 
     // RFC 6298 sections 2.3 and 2.4: RTO = SRTT + 4*RTTVAR, rounded up to the
     // minimum. With rtoVarianceFloor, Linux tcp_set_rto() instead: the minimum
@@ -734,11 +762,11 @@ bool TcpAlgorithmBase::sendData(bool sendCommandInvoked)
         }
     }
 
-    //
-    // Send window is effectively the minimum of the congestion window (cwnd)
-    // and the advertised window (snd_wnd).
-    //
+    // Send window is effectively the minimum of the congestion window (cwnd) and the
+    // advertised window (snd_wnd); data that a count of the bytes in flight sends beyond
+    uint32_t oldSndMax = state->snd_max; // SND.UNA + cwnd is Limited Transmit data
     bool sent = conn->sendData(state->snd_cwnd);
+    conn->countLimitedTransmitData(oldSndMax, state->snd_cwnd);
 
     // Data that a zero window stops, with nothing in flight, starts the persist timer,
     // as Linux tcp_check_probe_timer(): also after a zero window of the SYN-ACK, or when
@@ -779,8 +807,8 @@ void TcpAlgorithmBase::startPersistTimer()
     // sender SWS avoidance (RFC 9293 section 3.8.6.2.1, rule (4)); with a zero window,
     // the first zero-window probe. processWindowUpdate() treats the two roles apart.
     state->persistOverride = state->snd_wnd > 0 && state->snd_una == state->snd_max;
-    // the first probe after one RTO (SHLD-29), at most maxPersistTimeout, as the later
-    // ones (Linux caps the first interval too)
+    // the first probe when the zero window has existed for one RTO (SHLD-29), at most
+    // maxPersistTimeout, as the later ones (Linux caps the first interval too)
     simtime_t timeout = state->rexmit_timeout;
     // RFC 9293 section 3.8.6.2.1: "The override timeout should be in the range 0.1 -
     // 1.0 seconds." Linux sends the held data from its probe timer, after one RTO
@@ -788,7 +816,13 @@ void TcpAlgorithmBase::startPersistTimer()
     if (state->persistOverride && !swsOverrideAfterRto)
         timeout = std::min(std::max(timeout, SimTime(100, SIMTIME_MS)), SimTime(1, SIMTIME_S));
     state->persist_timeout = std::min(timeout, maxPersistTimeout);
-    conn->scheduleAfter(state->persist_timeout, persistTimer);
+    // SHLD-29 counts from the time when the zero window began, so data that comes after
+    // the window has been zero for that time gets the first probe at once; Linux arms its
+    // timer one RTO after the data waits (tcp_check_probe_timer(), firstProbeFromDataWait)
+    simtime_t delay = state->persist_timeout;
+    if (!state->persistOverride && !firstProbeFromDataWait && state->zeroWindowStartTime >= SIMTIME_ZERO)
+        delay = std::max(SIMTIME_ZERO, state->zeroWindowStartTime + state->persist_timeout - simTime());
+    conn->scheduleAfter(delay, persistTimer);
 }
 
 void TcpAlgorithmBase::sendCommandInvoked()
@@ -954,6 +988,8 @@ void TcpAlgorithmBase::receiveSeqChanged()
 
 void TcpAlgorithmBase::receivedAckForUnackedData(uint32_t firstSeqAcked)
 {
+    state->unansweredProbes = 0; // an ACK answers the zero-window probes (Linux tcp_ack(), tcp_input.c:4364)
+
     if (!state->ts_enabled) {
         // if round-trip time measurement is running, check if rtseq has been acked
         if (state->rtseq_sendtime != 0 && seqLess(state->rtseq, state->snd_una)) {
@@ -1086,6 +1122,22 @@ void TcpAlgorithmBase::restartOverrideTimerAsProbe()
 
 void TcpAlgorithmBase::receivedAckForAlreadyAckedData(const TcpHeader *tcpHeader, uint32_t payloadLength)
 {
+    // an ACK at SND.UNA answers the zero-window probes, also when it still shows a zero window,
+    // as Linux tcp_ack() resets icsk_probes_out (tcp_input.c:4364); an older ACK does not (old_ack)
+    if (tcpHeader->getAckNo() == state->snd_una)
+        state->unansweredProbes = 0;
+
+    // RFC 8985 section 7.2: no probe timeout while segments are SACKed, where RACK and
+    // Limited Transmit act (rfc8985.txt:935-942), and section 8: the timers are mutually
+    // exclusive (rfc8985.txt:1140-1145). An ACK that leaves a SACKed segment outstanding
+    // cancels a pending probe timeout, and the RTO stays; a segment that is SACKed only in
+    // part does not count (hasSackedSegment()). An ACK of new data restarts the RTO,
+    // which cancels it (startRexmitTimer()). With tlpRule "linux" the probe timeout stays,
+    // as in Linux, where only an ACK that sets FLAG_SET_XMIT_TIMER re-arms the timer
+    // (tcp_set_xmit_timer(), tcp_input.c:3553-3557, 4399-4400)
+    if (!state->linuxTlpRule && hasSackedSegment())
+        cancelTimer(tlpTimer);
+
     // a window update is no duplicate ACK (RFC 5681 section 2, condition (e))
     if (processWindowUpdate())
         return;
@@ -1168,10 +1220,26 @@ void TcpAlgorithmBase::ackSent()
         state->quickAckCounter--;
     state->full_sized_segment_counter = 0; // reset counter
     state->ack_now = false; // reset flag
+    state->ackPushed = state->ackPushedTwice = false; // as Linux clears icsk_ack.pending at an ACK
     state->last_ack_sent = state->rcv_nxt; // update last_ack_sent, needed for TS option
     // if delayed ACK timer is running, cancel it
     if (delayedAckTimer->isScheduled())
         cancelTimer(delayedAckTimer);
+}
+
+void TcpAlgorithmBase::dataReadByApp(bool receiveQueueEmpty)
+{
+    // adaptiveDelayedAcks, as Linux __tcp_cleanup_rbuf() (tcp.c:1552-1573): a read after which
+    // no data waits sends the delayed ACK at once when a segment that likely ended a write of
+    // the peer waits for it (ICSK_ACK_PUSHED), outside the pingpong mode, or two short ones
+    // (ICSK_ACK_PUSHED2)
+    if (state->adaptiveDelayedAcks && receiveQueueEmpty && delayedAckTimer->isScheduled()
+        && (state->ackPushedTwice || (state->ackPushed && state->pingpongCount < TCP_PINGPONG_THRESH)))
+    {
+        EV_INFO << "The read emptied the receive queue after a pushed segment: sending the delayed ACK now\n";
+        state->ack_now = true;
+        conn->sendAck();
+    }
 }
 
 void TcpAlgorithmBase::dataSent(uint32_t fromseq)

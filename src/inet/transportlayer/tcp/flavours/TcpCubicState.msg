@@ -42,10 +42,11 @@ struct TcpCubicStateVariables extends TcpClassicAlgorithmBaseStateVariables
     simtime_t cubic_last_time = -1; ///< when cubic_cnt was last recomputed; -1 = never
     //@}
 
-    /// TCP friendliness: the window an AIMD(1, beta) Reno flow would have reached
+    /// TCP friendliness: the window an AIMD(alpha_cubic, beta) Reno flow would have reached
     //@{
     uint32_t cubic_ack_cnt = 0; ///< segments acked in this epoch
     uint32_t cubic_tcp_cwnd = 0; ///< W_est (segments)
+    uint32_t cwndPrior = 0; ///< cwnd_prior of RFC 9438 (segments): the window before the last reduction, or at the end of a slow start without one (section 4.10); W_est grows by 1 per window from it on (section 4.3); 0 = none yet
     //@}
 
     /// HyStart (hybrid slow start)
@@ -64,8 +65,10 @@ struct TcpCubicStateVariables extends TcpClassicAlgorithmBaseStateVariables
     double cubic_c = 0.4; ///< scaling constant of the cubic curve
     bool cubic_fast_convergence = true; ///< release more window when W_max shrinks
     bool cubic_tcp_friendliness = true; ///< never grow slower than Reno would
-    simtime_t cubic_delta = 0.01; ///< settling time after a window reduction, during which RTT samples are ignored
-    uint32_t cubic_cnt_clamp = 20; ///< cap on cubic_cnt while W_max is still unknown
+    simtime_t cubicDelta = 1; ///< settling time after a window reduction, during which RTT samples are ignored
+    uint32_t cubicCntClamp = 0; ///< cap on cubic_cnt while W_max is still unknown; 0 = no cap
+    bool linuxSsthreshRule = false; ///< ssthreshRule "linux": ssthresh from cwnd in whole segments, not from FlightSize
+    bool linuxAlphaRule = false; ///< alphaRule "linux": alpha_cubic stays 0.53, also when W_est reaches cwndPrior
     bool hystart_enabled = true; ///< look for a slow-start exit point
     int hystart_detect = 3; ///< bitmask of HystartDetect: 1 = ACK train, 2 = delay increase
     uint32_t hystart_low_window = 16; ///< smallest window (segments) at which HyStart acts

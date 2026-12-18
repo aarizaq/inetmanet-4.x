@@ -210,10 +210,15 @@ void TcpConnection::process_SEND(TcpEventCode& event, TcpCommand *tcpCommand, cM
     if ((state->sendQueueLimit > 0) && (sendQueue->getBytesAvailable(state->snd_una) > state->sendQueueLimit))
         state->queueUpdate = false;
 
-    // TCP_NOTSENT_LOWAT: the unsent bytes (from snd_nxt) exceed the mark, so the next
-    // TCP_I_SEND_MSG waits until the sending brings them to the mark
-    if (state->notsentLowat != (uint32_t)-1 && sendQueue->getBytesAvailable(state->snd_nxt) > state->notsentLowat)
+    // TCP_NOTSENT_LOWAT: the unsent bytes (from snd_nxt) reach the mark, where Linux stops a
+    // write (tcp_stream_memory_free(), tcp.c:506-515), so the next TCP_I_SEND_MSG waits
+    // until the sending brings them below half the mark
+    if (state->notsentLowat != (uint32_t)-1 && sendQueue->getBytesAvailable(state->snd_nxt) >= state->notsentLowat)
         state->notsentLowatUpdate = false;
+
+    // MSG_ZEROCOPY: the completion of a zero-copy SEND, after its data went out as far as
+    // the windows let it, as Linux net_zcopy_put() at the end of tcp_sendmsg_locked()
+    notifyZerocopyCompletions();
 }
 
 void TcpConnection::process_READ_REQUEST(TcpEventCode& event, TcpCommand *tcpCommand, cMessage *msg)
@@ -243,6 +248,7 @@ void TcpConnection::process_READ_REQUEST(TcpEventCode& event, TcpCommand *tcpCom
             sendToApp(dataMsg);
             maxByteCountRequested = 0;
             adjustRcvSpace(); // Linux tcp_rcv_space_adjust(), before the window update of the read
+            tcpAlgorithm->dataReadByApp(receiveQueue->getAmountOfBufferedBytes() == 0);
             // windowUpdateAfterRead, as Linux __tcp_cleanup_rbuf(): when the receiver can
             // now offer at least twice the window that is still open, an ACK tells the peer
             // at once; not after the FIN of the peer, because no more data comes
@@ -286,11 +292,11 @@ void TcpConnection::process_OPTIONS(TcpEventCode& event, TcpCommand *tcpCommand,
         notsentLowatSockopt = cmd->getValue();
         if (state != nullptr) {
             state->notsentLowat = notsentLowatSockopt < 0 ? (uint32_t)-1 : (uint32_t)notsentLowatSockopt;
-            // a writer that waits for the old mark is told at once when the unsent bytes
-            // are at the new one, or when the mark is off (Linux calls sk_write_space()
-            // in the setsockopt)
+            // a writer that waits for the old mark is told at once when twice the unsent
+            // bytes are below the new one, or when the mark is off (Linux calls sk_write_space()
+            // in the setsockopt, tcp.c:4147-4149, which wakes at half the mark, tcp.c:506-515)
             uint32_t notsentBytes = sendQueue->getBytesAvailable(state->snd_nxt);
-            if (!state->notsentLowatUpdate && (state->notsentLowat == (uint32_t)-1 || notsentBytes <= state->notsentLowat)) {
+            if (!state->notsentLowatUpdate && (state->notsentLowat == (uint32_t)-1 || 2 * (uint64_t)notsentBytes < state->notsentLowat)) {
                 sendIndicationToApp(TCP_I_SEND_MSG, notsentBytes);
                 state->notsentLowatUpdate = true;
             }
@@ -302,11 +308,21 @@ void TcpConnection::process_OPTIONS(TcpEventCode& event, TcpCommand *tcpCommand,
     else if (auto cmd = dynamic_cast<TcpSetWriterBlockedCommand *>(tcpCommand)) {
         writerBlocked = cmd->getBlocked();
         EV_DETAIL << "The application writer is " << (writerBlocked ? "blocked on the send buffer" : "not blocked") << "\n";
-        updateSndbufLimitedChrono();
+        updateSndbufLimitedChrono(false); // a block starts nothing, an unblock ends a limited interval
     }
     else if (auto cmd = dynamic_cast<TcpSetMaxSegCommand *>(tcpCommand)) {
         // TCP_MAXSEG, as Linux: the largest segment that this connection sends; before
-        // the open it also limits the MSS option (configureStateVariables() takes it then)
+        // the open it also limits the MSS option (configureStateVariables() takes it then).
+        // Linux reads it only at the connection setup (mss_clamp, tcp_output.c:4118-4120;
+        // tcp_input.c:4572-4575) and only stores it later (tcp.c:3833), so a connection that
+        // has the SYN of its peer keeps its MSS
+        bool synchronized = state != nullptr && fsm.getState() != TCP_S_INIT && fsm.getState() != TCP_S_LISTEN && fsm.getState() != TCP_S_SYN_SENT;
+        if (synchronized) {
+            EV_DETAIL << "TCP_MAXSEG on an open connection: the MSS stays " << state->snd_mss << "\n";
+            delete tcpCommand;
+            delete msg;
+            return;
+        }
         maxSegSockopt = cmd->getValue();
         if (state != nullptr && maxSegSockopt > 0 && (uint32_t)maxSegSockopt < state->snd_mss) {
             state->snd_mss = maxSegSockopt;
@@ -426,7 +442,7 @@ void TcpConnection::process_CLOSE(TcpEventCode& event, TcpCommand *tcpCommand, c
         case TCP_S_ESTABLISHED:
         case TCP_S_CLOSE_WAIT:
             //
-            // SYN_RCVD processing (ESTABLISHED and CLOSE_WAIT are similar):
+            // SYN_RCVD processing (CLOSE_WAIT is similar; ESTABLISHED, see below):
             //"
             // If no SENDs have been issued and there is no pending data to send,
             // then form a FIN segment and send it, and enter FIN-WAIT-1 state;
@@ -451,7 +467,13 @@ void TcpConnection::process_CLOSE(TcpEventCode& event, TcpCommand *tcpCommand, c
             else {
                 EV_DETAIL << "SEND of " << (sendQueue->getBufferEndSeq() - state->snd_max)
                           << " bytes pending, deferring sending of FIN\n";
-                event = TCP_E_IGNORE;
+                // RFC 9293 section 3.10.4, CLOSE in ESTABLISHED: "Queue this until all
+                // preceding SENDs have been segmentized, then form a FIN segment and send
+                // it. In any case, enter FIN-WAIT-1 state." (as Linux tcp_close_state()).
+                // SYN-RECEIVED and CLOSE-WAIT queue the CLOSE itself: the state follows
+                // when the FIN goes (processSegment1stThru8th()).
+                if (fsm.getState() != TCP_S_ESTABLISHED)
+                    event = TCP_E_IGNORE;
             }
             state->send_fin = true;
             state->snd_fin_seq = sendQueue->getBufferEndSeq();
@@ -527,10 +549,13 @@ void TcpConnection::process_STATUS(TcpEventCode& event, TcpCommand *tcpCommand, 
         closedInfo->setRexmitCount(UINT_MAX);
         closedInfo->setNumRtos(UINT_MAX);
         closedInfo->setSsthresh(UINT_MAX);
-        closedInfo->setLost(UINT_MAX);
+        closedInfo->setLost(0); // a fresh Linux socket has lost_out 0 (tcp.c:4290)
         closedInfo->setRetrans(UINT_MAX);
-        closedInfo->setBackoff(UINT_MAX);
-        closedInfo->setProbes(UINT_MAX);
+        // a fresh Linux socket has icsk_backoff and icsk_probes_out 0, and the reordering degree
+        // sysctl_tcp_reordering, whose counterpart is dupthresh (tcp.c:462, 4240, 4257-4258)
+        closedInfo->setBackoff(0);
+        closedInfo->setProbes(0);
+        closedInfo->setReordering(tcpMain->par("dupthresh").intValue());
         msg->setControlInfo(closedInfo);
         msg->setKind(TCP_I_STATUS);
         check_and_cast<Message *>(msg)->addTag<SocketInd>()->setSocketId(socketId);
@@ -631,7 +656,11 @@ void TcpConnection::process_STATUS(TcpEventCode& event, TcpCommand *tcpCommand, 
     // Segment counts are approximated from byte totals by rounding UP: Linux
     // counts skbs, and a single retransmitted/lost sub-MSS segment must report 1,
     // not 0.
-    if (state->sack_enabled && rexmitQueue != nullptr && state->snd_mss > 0)
+    // lost, as Linux tcpi_lost = lost_out (tcp.c:4290), also without SACK: a timeout marks
+    // each outstanding segment lost (tcp_timeout_mark_lost()), and a fast retransmit without
+    // SACK the first one (tcp_newreno_mark_lost()), as markOutstandingLostOnRto() and
+    // markHeadLost() do
+    if (rexmitQueue != nullptr && state->snd_mss > 0)
         statusInfo->setLost((rexmitQueue->getLost() + state->snd_mss - 1) / state->snd_mss);
     else
         statusInfo->setLost(UINT_MAX);
@@ -643,7 +672,7 @@ void TcpConnection::process_STATUS(TcpEventCode& event, TcpCommand *tcpCommand, 
 
     if (auto *baseAlgState = dynamic_cast<TcpAlgorithmBaseStateVariables *>(state)) {
         statusInfo->setBackoff(baseAlgState->rexmit_count);
-        statusInfo->setProbes(baseAlgState->zeroWindowProbesSent);
+        statusInfo->setProbes(baseAlgState->unansweredProbes);
     }
     else {
         statusInfo->setBackoff(UINT_MAX);

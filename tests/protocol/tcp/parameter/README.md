@@ -12,20 +12,20 @@ this file gives what is special to this folder.
 
 ## The groups
 
-The 354 tests cover the 119 parameters of the modules of `transportlayer/tcp` and of
+The 378 tests cover the 129 parameters of the modules of `transportlayer/tcp` and of
 `TcpSpoof`. Each folder is a group of parameters, in the order of the NED comment of `Tcp`:
 
 | Folder | Parameters | Tests |
 | --- | --- | ---: |
-| `ack/` | acknowledgments | 14 |
+| `ack/` | acknowledgments | 15 |
 | `setup/` | connection setup and header options | 39 |
-| `send/` | sending data | 21 |
+| `send/` | sending data | 23 |
 | `rto/` | retransmission timeout | 13 |
-| `congestion/` | congestion control and the algorithm modules | 95 |
-| `recovery/` | loss detection and recovery | 26 |
+| `congestion/` | congestion control and the algorithm modules | 101 |
+| `recovery/` | loss detection and recovery | 33 |
 | `receive/` | receive window and buffer | 26 |
-| `close/` | connection close, the checks of arriving segments, ICMP errors | 15 |
-| `ecn/` | ECN and AccECN | 17 |
+| `close/` | connection close, the checks of arriving segments, ICMP errors | 21 |
+| `ecn/` | ECN and AccECN | 19 |
 | `pmtu/` | path MTU | 15 |
 | `keepalive/` | keepalive | 13 |
 | `fastopen/` | TCP Fast Open | 34 |

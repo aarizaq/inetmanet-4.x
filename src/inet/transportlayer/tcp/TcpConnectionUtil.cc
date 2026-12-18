@@ -1145,10 +1145,13 @@ void TcpConnection::configureStateVariables()
     state->synLinearTimeouts = tcpMain->par("synLinearTimeouts");
     state->dropSynData = tcpMain->par("dropSynData");
     state->resendSynAckForRepeatedSyn = tcpMain->par("resendSynAckForRepeatedSyn");
+    state->dsackForRepeatedSyn = tcpMain->par("dsackForRepeatedSyn");
+    state->mssOptionFollowsPathMtu = tcpMain->par("mssOptionFollowsPathMtu");
     state->cwndLimitedSlowStart = tcpMain->par("cwndLimitedSlowStart");
     state->cwndLimitedCongestionAvoidance = tcpMain->par("cwndLimitedCongestionAvoidance");
     state->linuxZeroWindowProbe = !strcmp(tcpMain->par("zeroWindowProbe").stringValue(), "linux");
     state->linuxDuplicateAckWindowRule = !strcmp(tcpMain->par("duplicateAckWindowRule").stringValue(), "linux");
+    state->linuxRackRttOrder = !strcmp(tcpMain->par("rackRttOrder").stringValue(), "linux");
     state->linuxBytesInFlight = !strcmp(tcpMain->par("bytesInFlightRule").stringValue(), "linux");
     state->nagle_enabled = tcpMain->par("nagleEnabled"); // Nagle's algorithm (RFC 896) enabled/disabled
     if (corkSockopt >= 0)
@@ -1159,6 +1162,7 @@ void TcpConnection::configureStateVariables()
     state->pushOnWriteBoundary = tcpMain->par("pushSegmentsOnWriteBoundary");
     state->pushLastBuffered = tcpMain->par("pushLastBufferedSegment");
     state->tsRecentAfterAckCheck = tcpMain->par("tsRecentAfterAckCheck");
+    state->synAckTsecrCheck = tcpMain->par("synAckTsecrCheck");
     state->rfc5961AckCheck = tcpMain->par("rfc5961AckCheck");
     state->dropBeyondWindowEdge = tcpMain->par("dropBeyondWindowEdge");
     state->urgentOutOfBand = tcpMain->par("urgentOutOfBand");
@@ -1232,6 +1236,7 @@ void TcpConnection::configureStateVariables()
     state->lossUndoEnabled = tcpMain->par("lossUndoEnabled");
     state->frtoEnabled = tcpMain->par("frtoEnabled");
     state->tlpEnabled = tcpMain->par("tlpEnabled");
+    state->linuxTlpRule = !strcmp(tcpMain->par("tlpRule").stringValue(), "linux");
     state->adaptiveReorderingEnabled = tcpMain->par("adaptiveReorderingEnabled");
     state->dsack_enabled = tcpMain->par("dsackEnabled");
     int maxReordering = tcpMain->par("maxReordering");
@@ -1442,6 +1447,13 @@ void TcpConnection::sendSyn()
     // write header options
     writeHeaderOptions(tcpHeader);
     bool attachSynData = synDataLen > 0 && state->syn_rexmit_count == 0;
+    // pushLastBufferedSegment: a SYN that carries all the queued data is the last
+    // buffered segment, so it has PSH (RFC 9293 section 3.9.1.2, MUST-61), as a segment
+    // of sendSegment(); pushSegmentsOnWriteBoundary replaces the rule, and Linux gives
+    // the SYN only the flags of a SYN (tcp_send_syn_data(), tcp_output.c:4229)
+    if (attachSynData && state->pushLastBuffered && !state->pushOnWriteBoundary
+            && state->iss + 1 + synDataLen == sendQueue->getBufferEndSeq())
+        tcpHeader->setPshBit(true);
     Packet *fp = attachSynData ? sendQueue->createSegmentWithBytes(state->iss + 1, synDataLen) : new Packet("SYN");
 
     state->handshakeSentTime = simTime(); // for the handshake RTT seed on ESTABLISHED
@@ -1450,11 +1462,6 @@ void TcpConnection::sendSyn()
 
     // send it
     sendToIP(fp, tcpHeader);
-
-    // the data of a Fast Open SYN goes out here, not by sendSegment(), so its zero-copy
-    // SENDs complete here (snd_nxt is past the SYN data)
-    if (attachSynData)
-        notifyZerocopyCompletions();
 }
 
 void TcpConnection::sendSynAck()
@@ -1848,10 +1855,6 @@ uint32_t TcpConnection::sendSegment(uint32_t bytes)
         state->snd_nxt = state->snd_fin_seq + 1;
     }
 
-    notifyZerocopyCompletions();
-
-    updateSndbufLimitedChrono(); // this segment can have sent the last unsent data
-
     // copy the region of tcpHeader to rexmitQueue; without SACK, the queue
     // still records what is in flight
     rexmitQueue->enqueueSentData(old_snd_nxt, state->snd_nxt);
@@ -1876,10 +1879,11 @@ uint32_t TcpConnection::sendSegment(uint32_t bytes)
         state->queueUpdate = true;
     }
 
-    // TCP_NOTSENT_LOWAT: the unsent bytes are at the mark again
+    // TCP_NOTSENT_LOWAT: twice the unsent bytes are below the mark, where Linux wakes the
+    // writer (tcp_stream_memory_free() with wake = 1, tcp.c:506-515)
     if (state->notsentLowat != (uint32_t)-1 && !state->notsentLowatUpdate) {
         uint32_t notsentBytes = sendQueue->getBytesAvailable(state->snd_nxt);
-        if (notsentBytes <= state->notsentLowat) {
+        if (2 * (uint64_t)notsentBytes < state->notsentLowat) {
             sendIndicationToApp(TCP_I_SEND_MSG, notsentBytes);
             state->notsentLowatUpdate = true;
         }
@@ -1893,10 +1897,13 @@ uint32_t TcpConnection::sendSegment(uint32_t bytes)
     // remember highest seq sent (snd_nxt may be set back on retransmission,
     // but we'll need snd_max to check validity of ACKs -- they must ack
     // something we really sent)
-    if (seqGreater(state->snd_nxt, state->snd_max)) {
+    bool newDataSent = seqGreater(state->snd_nxt, state->snd_max);
+    if (newDataSent) {
         state->snd_max = state->snd_nxt;
         emit(sndMaxSignal, state->snd_max);
     }
+
+    updateSndbufLimitedChrono(newDataSent); // this segment can have sent the last unsent data
 
     // The peak segments in flight in the current window of data, as Linux
     // tcp_cwnd_validate() keeps it: a new window starts when snd_una has passed
@@ -1954,19 +1961,22 @@ void TcpConnection::enqueueSendCommandData(Packet *packet)
 
     // pushSegmentsOnWriteBoundary, as Linux tcp_sendmsg(): forced_push() marks the skb that
     // a write fills more than max_window/2 after the last mark. The skbs of a write are
-    // size_goal long (tcp_xmit_size_goal(), half the largest window in whole MSS), and
-    // the PSH of a mark is on the second MSS of the skb.
-    if (state->pushOnWriteBoundary && !msgMore && state->max_window > 0) {
+    // size_goal long: half the largest window (the whole window when it is at most 536
+    // bytes) in whole mss_now, the MSS less the options of a data segment, and at least
+    // one mss_now (tcp_xmit_size_goal(), tcp_bound_to_half_wnd(), tcp.c:968-979,
+    // include/net/tcp.h:840-848). The PSH of a mark is on the second MSS of the skb, or
+    // at the end of an skb of one MSS.
+    if (state->pushOnWriteBoundary && !msgMore && state->max_window > 0 && state->snd_effmss > 0) {
         uint32_t halfWnd = state->max_window >> 1;
-        const uint32_t mssCache = 1460; // Linux tp->mss_cache (IPv4 PMTU 1500 - 40)
-        uint32_t alignQ = (halfWnd + mssCache - 1) & ~(mssCache - 1); // the ALIGN() of Linux, which is for a power of 2
-        uint32_t sizeGoal = std::max((alignQ / state->snd_mss) * state->snd_mss, state->snd_mss);
+        uint32_t cutoff = state->max_window > 536 ? halfWnd : state->max_window;
+        uint32_t sizeGoal = std::max((cutoff / state->snd_effmss) * state->snd_effmss, state->snd_effmss);
+        uint32_t markOffset = std::min(2 * state->snd_effmss, sizeGoal);
         uint32_t writeEndSeq = sendQueue->getBufferEndSeq();
         for (uint32_t f = writeStartSeq + sizeGoal; seqLE(f, writeEndSeq); f += sizeGoal) {
             if (seqGreater(f, state->pushed_seq + halfWnd)) {
-                insertSeqNum(forcedPushSeqNums, f - sizeGoal + 2 * state->snd_mss);
+                insertSeqNum(forcedPushSeqNums, f - sizeGoal + markOffset);
                 state->pushed_seq = f;
-                EV_DETAIL << "forced_push: PSH at sequence number " << f - sizeGoal + 2 * state->snd_mss << "\n";
+                EV_DETAIL << "forced_push: PSH at sequence number " << f - sizeGoal + markOffset << "\n";
             }
         }
     }
@@ -1977,15 +1987,15 @@ void TcpConnection::enqueueSendCommandData(Packet *packet)
         state->pushed_seq = sendQueue->getBufferEndSeq();
     }
 
-    // MSG_ZEROCOPY: the completion of this SEND waits until its last byte goes out
+    // MSG_ZEROCOPY: the completion of this SEND comes at its end (process_SEND()), or at the
+    // ACK of its data that goes on a Fast Open SYN (notifyZerocopyCompletions())
     if (zerocopy) {
-        uint32_t endSeq = sendQueue->getBufferEndSeq();
-        zerocopySeqNums[endSeq] = nextZerocopyId;
-        EV_DETAIL << "MSG_ZEROCOPY: completion " << nextZerocopyId << " at sequence number " << endSeq << "\n";
+        zerocopySeqNums[writeStartSeq] = nextZerocopyId;
+        EV_DETAIL << "MSG_ZEROCOPY: completion " << nextZerocopyId << " of the data from sequence number " << writeStartSeq << "\n";
         nextZerocopyId++;
     }
 
-    updateSndbufLimitedChrono(); // new unsent data ends a limited interval
+    updateSndbufLimitedChrono(false); // new unsent data ends a limited interval
 }
 
 int TcpConnection::deriveLinuxCaState() const
@@ -2144,9 +2154,19 @@ bool TcpConnection::sendData(uint32_t congestionWindow)
     uint32_t burstSegs = state->pushOnWriteBoundary ? getGsoBurstSegments(congestionWindow, bytesInFlight, effectiveMss) : 1;
     uint32_t newSegIdx = 0;
     uint32_t oldSndMax = state->snd_max;
+    // MSG_EOR: a held partial that a later SEND closed by a record boundary goes now, in
+    // front of the next record, with the PSH of a held partial (see below), as Linux marks
+    // PSH on the tail skb of a write without MSG_MORE (tcp_push(), tcp_mark_push())
+    uint32_t heldRecordEnd = state->snd_nxt;
+    if ((state->corkedDataPending || state->corkFlush) && (state->pushHeldPartial || state->forcePushHeld) && state->snd_nxt == state->snd_max) {
+        auto boundary = findSeqNumAfter(eorSeqNums, state->snd_nxt);
+        if (boundary != eorSeqNums.end())
+            heldRecordEnd = *boundary;
+    }
+    auto endsHeldRecord = [&] (uint32_t bytes) { return seqGreater(heldRecordEnd, state->snd_nxt) && seqLE(heldRecordEnd, state->snd_nxt + bytes); };
     while (bytesToSend >= effectiveMss) {
         bool newData = seqGE(state->snd_nxt, oldSndMax);
-        state->pushThisSegment = newData && burstSegs > 1 && newSegIdx % burstSegs == burstSegs - 1;
+        state->pushThisSegment = (newData && burstSegs > 1 && newSegIdx % burstSegs == burstSegs - 1) || endsHeldRecord(effectiveMss);
         uint32_t sentBytes = sendSegment(effectiveMss);
         state->pushThisSegment = false;
         if (newData)
@@ -2167,7 +2187,9 @@ bool TcpConnection::sendData(uint32_t congestionWindow)
     // last record boundary.
     uint32_t recordEnd = bytesToSend > 0 && !swsHold(effectiveWin, buffered) ? getLastRecordBoundaryBefore(state->snd_nxt + bytesToSend) : state->snd_nxt;
     while (seqLess(state->snd_nxt, recordEnd)) {
+        state->pushThisSegment = endsHeldRecord(recordEnd - state->snd_nxt);
         uint32_t sentBytes = sendSegment(recordEnd - state->snd_nxt);
+        state->pushThisSegment = false;
         if (sentBytes == 0)
             break;
         bytesToSend -= sentBytes;
@@ -2296,12 +2318,24 @@ uint32_t TcpConnection::getGsoBurstSegments(uint32_t congestionWindow, uint32_t 
 
 void TcpConnection::notifyZerocopyCompletions()
 {
-    // MSG_ZEROCOPY: a completion for each zero-copy SEND whose data went out now; one
-    // segment can complete several small SENDs. As Linux on a device that copies the
-    // data (a tun device), TCP is then done with the buffer of the application.
-    while (!zerocopySeqNums.empty() && !seqGreater(zerocopySeqNums.begin()->first, state->snd_nxt)) {
-        uint32_t zerocopyId = zerocopySeqNums.begin()->second;
-        zerocopySeqNums.erase(zerocopySeqNums.begin());
+    // MSG_ZEROCOPY: INET copies the data of a SEND into its send queue, so TCP is done
+    // with the buffer of the application at the end of the SEND, also when cwnd or the
+    // window holds the data back, as Linux on a device that copies the data (a tun
+    // device): zerocopy = 0 without NETIF_F_SG, and net_zcopy_put() at the end of the
+    // send call (tcp.c:1154-1157, 1418-1420). But a SEND whose data goes on a Fast Open
+    // SYN completes when an ACK covers that data: Linux attaches its reference to the
+    // buffer of the SYN data (skb_zcopy_set(), tcp_output.c:4247), which stays in the
+    // retransmission queue (tcp_output.c:4271) until tcp_clean_rtx_queue() frees it
+    // (tcp_input.c:3698), also when the SYN-ACK leaves the data to a retransmission
+    uint32_t synDataEnd = state->iss + 1 + state->fastopenSynDataLen;
+    bool synDataUnacked = state->fastopenSynDataLen > 0 && seqLess(state->snd_una, synDataEnd);
+    for (auto it = zerocopySeqNums.begin(); it != zerocopySeqNums.end();) {
+        if (synDataUnacked && seqLess(it->first, synDataEnd)) {
+            ++it; // the data of this SEND starts on the SYN
+            continue;
+        }
+        uint32_t zerocopyId = it->second;
+        it = zerocopySeqNums.erase(it);
         EV_INFO << "Notifying app: ZEROCOPY_COMPLETION id=" << zerocopyId << "\n";
         auto *indication = new Indication("ZerocopyCompletion", TCP_I_ZEROCOPY_COMPLETION);
         auto *completionInfo = new TcpZerocopyCompletionInfo();
@@ -2899,7 +2933,7 @@ bool TcpConnection::processTSOption(const Ptr<const TcpHeader>& tcpHeader, const
             EV_DETAIL << "Setting ts_recent from the handshake segment: ts_recent=" << state->ts_recent << "\n";
         }
     }
-    // a synchronized connection updates TS.Recent after the window test, see updateTsRecent()
+    // a synchronized connection updates TS.Recent before the window test, see updateTsRecent()
 
     return true;
 }
@@ -2908,10 +2942,10 @@ void TcpConnection::updateTsRecent(const Ptr<const TcpHeader>& tcpHeader)
 {
     // RFC 7323 section 5.3: "R3) If an arriving segment satisfies SEG.TSval >= TS.Recent
     // and SEG.SEQ <= Last.ACK.sent (see Section 4.3), then record its timestamp in
-    // TS.Recent", after the window test (R2), so a segment outside the window does not
-    // set it. A RST changes no timestamp state (section 5.2). An older TSval sets
-    // TS.Recent only when TS.Recent is invalid after 24 days of idle time (section 5.5);
-    // else PAWS has dropped the segment.
+    // TS.Recent", before the window test (R2), as appendix D does, so a copy that the window
+    // test rejects sets it too (change (f)(1)). A RST changes no timestamp state (section 5.2).
+    // An older TSval sets TS.Recent only when TS.Recent is invalid after 24 days of idle time
+    // (section 5.5); else PAWS has dropped the segment.
     const TcpOptionTimestamp *option = state->ts_enabled && !tcpHeader->getRstBit() ? findTSOption(tcpHeader) : nullptr;
     if (option == nullptr)
         return;
@@ -3036,12 +3070,14 @@ uint32_t TcpConnection::mssToMtu(uint32_t mss) const
 
 void TcpConnection::retransmitSynAfterMtuReduction(uint32_t newMss)
 {
-    // in SYN_SENT, as Linux tcp_v4_mtu_reduced() and tcp_v6_mtu_reduced(): the MSS option
-    // of the next SYN falls too (advmss of the route). The error shows that a router
-    // dropped the SYN, but only a SYN with data goes again at once, as a bare SYN
-    // (tcp_simple_retransmit(), kernel commit c31b70c9968f); a SYN without data is not
-    // larger than the new MSS, and it waits for its timer
-    if (newMss < state->advertisedMss)
+    // in SYN_SENT, as Linux tcp_v4_mtu_reduced() and tcp_v6_mtu_reduced(): the error shows
+    // that a router dropped the SYN, but only a SYN with data goes again at once, as a bare
+    // SYN (tcp_simple_retransmit(), kernel commit c31b70c9968f); a SYN without data is not
+    // larger than the new MSS, and it waits for its timer. The MSS option of the next SYN
+    // keeps its value: "PMTU Discovery does not affect the value sent in the TCP MSS option"
+    // (RFC 1191 section 6.4, rfc1191.txt:771-773; RFC 8201 section 5.4, rfc8201.txt:654-656);
+    // mssOptionFollowsPathMtu lowers it, as Linux (advmss of the route, tcp_advertise_mss())
+    if (state->mssOptionFollowsPathMtu && newMss < state->advertisedMss)
         state->advertisedMss = newMss;
     if (seqGreater(state->snd_max, state->iss + 1)) {
         EV_DETAIL << "The SYN carried data: retransmitting a bare SYN at once\n";
@@ -3326,10 +3362,16 @@ TcpHeader TcpConnection::writeHeaderOptions(const Ptr<TcpHeader>& tcpHeader)
                 uint64_t largestWindow = std::max(state->maxRcvBuffer, state->window_clamp);
                 if (state->rcv_ssthresh > 0 && !state->rcvbufLocked)
                     largestWindow = std::max<uint64_t>(largestWindow, state->rcvBufferMax);
-                // the smallest shift count whose largest window represents it
-                state->rcv_wnd_scale = 0;
-                while (((uint64_t)TCP_MAX_WIN << state->rcv_wnd_scale) < largestWindow && state->rcv_wnd_scale < 14) // RFC 7323 section 2.3: "the shift count MUST be limited to 14"
-                    state->rcv_wnd_scale++;
+                // the shift count of Linux tcp_select_initial_window() (tcp_output.c:262-269):
+                // ilog2 of that window, less 15, from 0 to 14 (RFC 7323 section 2.3: "the
+                // shift count MUST be limited to 14"); RFC 7323 leaves the value to the
+                // receiver (rfc7323.txt:480-482). A window in the 2^s - 1 bytes below 2^(16+s)
+                // gets s, one less than the smallest shift count that represents it, and the
+                // offer stops at 65535 << s (updateRcvWnd())
+                int log2Window = 0;
+                for (uint64_t window = largestWindow; window > 1; window >>= 1)
+                    log2Window++;
+                state->rcv_wnd_scale = std::min(std::max(log2Window - 15, 0), 14);
             }
 
             TcpOptionWindowScale *option = new TcpOptionWindowScale();
@@ -3340,11 +3382,18 @@ TcpHeader TcpConnection::writeHeaderOptions(const Ptr<TcpHeader>& tcpHeader)
             tcpHeader->appendHeaderOption(option);
         }
 
+        // alignOptions: SACK-Permitted and the timestamp share one 32-bit word when this
+        // segment carries both; else two NOPs come before the one it carries, as Linux
+        // tcp_options_write() (tcp_output.c:683-695, 750-756). What counts is the segment,
+        // not the support of the host: a SYN-ACK to a SYN without a timestamp carries none.
+        bool sendSackPermitted = state->sack_support && (state->rcv_sack_perm || (fsm.getState() == TCP_S_INIT
+                                                             || (fsm.getState() == TCP_S_SYN_SENT && (state->syn_rexmit_count > 0 || state->fastopenSynDeferred))));
+        bool sendTimestamp = state->ts_support && (state->rcv_initial_ts || (fsm.getState() == TCP_S_INIT
+                                                            || (fsm.getState() == TCP_S_SYN_SENT && (state->syn_rexmit_count > 0 || state->fastopenSynDeferred))));
+
         // SACK_PERMITTED header option
-        if (state->sack_support && (state->rcv_sack_perm || (fsm.getState() == TCP_S_INIT
-                                                             || (fsm.getState() == TCP_S_SYN_SENT && (state->syn_rexmit_count > 0 || state->fastopenSynDeferred)))))
-        {
-            if (tcpMain->alignOptions && !state->ts_support) { // if TS is supported by host, do not add NOPs to this segment
+        if (sendSackPermitted) {
+            if (tcpMain->alignOptions && !sendTimestamp) { // the timestamp of this segment fills the word, else NOPs
                 // 2 padding bytes
                 tcpHeader->appendHeaderOption(new TcpOptionNop()); // NOP
                 tcpHeader->appendHeaderOption(new TcpOptionNop()); // NOP
@@ -3359,10 +3408,8 @@ TcpHeader TcpConnection::writeHeaderOptions(const Ptr<TcpHeader>& tcpHeader)
         }
 
         // TS header option
-        if (state->ts_support && (state->rcv_initial_ts || (fsm.getState() == TCP_S_INIT
-                                                            || (fsm.getState() == TCP_S_SYN_SENT && (state->syn_rexmit_count > 0 || state->fastopenSynDeferred)))))
-        {
-            if (tcpMain->alignOptions && !state->sack_support) { // if SACK is supported by host, do not add NOPs to this segment
+        if (sendTimestamp) {
+            if (tcpMain->alignOptions && !sendSackPermitted) { // SACK-Permitted of this segment fills the word, else NOPs
                 // 2 padding bytes
                 tcpHeader->appendHeaderOption(new TcpOptionNop()); // NOP
                 tcpHeader->appendHeaderOption(new TcpOptionNop()); // NOP
@@ -3539,14 +3586,18 @@ uint32_t TcpConnection::getTSecr(const Ptr<const TcpHeader>& tcpHeader) const
     return 0;
 }
 
-void TcpConnection::updateSndbufLimitedChrono()
+void TcpConnection::updateSndbufLimitedChrono(bool newDataSent)
 {
-    // as Linux at the end of tcp_write_xmit(): the send buffer limits the sender when
-    // the write queue has no unsent data, but the blocked writer waits for space
+    // as Linux tcp_cwnd_validate() after tcp_write_xmit() sent data (tcp_output.c:2190-2200):
+    // the send buffer limits the sender from a transmission of new data that leaves no
+    // unsent data while the writer is blocked, in ESTABLISHED or CLOSE-WAIT; a block alone
+    // starts nothing. Unlike Linux, INET does not ask whether cwnd limits the sender
+    // (TcpCommand.msg). The time stops when the condition ends.
     if (state == nullptr || sendQueue == nullptr)
         return;
     bool limited = writerBlocked && sendQueue->getBytesAvailable(state->snd_nxt) == 0 && state->snd_una != state->snd_max;
-    if (limited && state->sndbufLimitedStartTime < SIMTIME_ZERO)
+    if (limited && newDataSent && state->sndbufLimitedStartTime < SIMTIME_ZERO
+            && (fsm.getState() == TCP_S_ESTABLISHED || fsm.getState() == TCP_S_CLOSE_WAIT))
         state->sndbufLimitedStartTime = simTime();
     else if (!limited && state->sndbufLimitedStartTime >= SIMTIME_ZERO) {
         state->sndbufLimitedAccumulated += simTime() - state->sndbufLimitedStartTime;
@@ -3593,9 +3644,46 @@ void TcpConnection::chargeRcvBuffer(uint32_t payloadBytes)
     if (payloadBytes >= rcvMssEstimate) {
         if (payloadBytes != rcvMssEstimate) {
             uint64_t ratio = ((uint64_t)payloadBytes << 8) / truesize;
+            uint8_t oldRatio = rcvScalingRatio;
             rcvScalingRatio = (uint8_t)std::min<uint64_t>(ratio ? ratio : 1, 255);
+            if (state->rcv_ssthresh > 0 && rcvScalingRatio != oldRatio)
+                moveWindowClampToRatio();
         }
         rcvMssEstimate = std::min<uint32_t>(payloadBytes, state->advertisedMss > 0 ? (uint32_t)state->advertisedMss : payloadBytes);
+    }
+}
+
+void TcpConnection::moveWindowClampToRatio()
+{
+    // windowAutoTuning, as Linux tcp_measure_rcv_mss() (tcp_input.c:244-259) and
+    // tcp_set_window_clamp() (tcp.c:3792-3822): a new ratio moves the clamp to the buffer at
+    // that ratio; a lower clamp lowers rcv_ssthresh, a higher one raises it to the window
+    // offered, and the receive space stays at most the clamp. The clamp stays at most 65535
+    // << the shift count in effect, which Linux sets only at the SYN (tcp_output.c:271-273)
+    uint64_t maxWin = (uint64_t)TCP_MAX_WIN << (state->ws_enabled ? state->rcv_wnd_scale : 0);
+    uint32_t clamp = (uint32_t)std::min<uint64_t>(((uint64_t)state->rcvBufferSize * rcvScalingRatio) >> 8, maxWin);
+    if (clamp < state->window_clamp)
+        state->rcv_ssthresh = std::min(state->rcv_ssthresh, clamp);
+    else if (clamp > state->window_clamp)
+        state->rcv_ssthresh = std::max(std::min(state->rcv_wnd, clamp), state->rcv_ssthresh);
+    state->window_clamp = clamp;
+    if (rcvqSpace > clamp)
+        rcvqSpace = clamp;
+}
+
+void TcpConnection::growRcvSsthresh(uint32_t payloadLength)
+{
+    // windowAutoTuning, as Linux tcp_grow_window(): a data segment grows the offer by
+    // max(2 * MSS, 2 * its length), up to the clamp and the free buffer at the ratio of
+    // payload to truesize, tcp_space() (tcp_input.c:706, 726)
+    if (state->rcv_ssthresh == 0)
+        return;
+    uint64_t freeSpace = rcvBufOccupancy < state->rcvBufferSize ? (((uint64_t)state->rcvBufferSize - rcvBufOccupancy) * rcvScalingRatio) >> 8 : 0;
+    uint32_t limit = (uint32_t)std::min<uint64_t>(state->window_clamp, freeSpace);
+    if (state->rcv_ssthresh < limit) {
+        uint32_t increase = std::max<uint32_t>(2 * state->snd_mss, 2 * payloadLength);
+        state->rcv_ssthresh += std::min(limit - state->rcv_ssthresh, increase);
+        EV_DETAIL << "Window auto-tuning: the offer grows to " << state->rcv_ssthresh << "\n";
     }
 }
 
@@ -3610,6 +3698,14 @@ void TcpConnection::growRcvBufferForOutOfOrderData(uint32_t endSeq)
 
 void TcpConnection::initRcvSpace()
 {
+    // windowAutoTuning: the clamp is at most the largest window that the shift count in
+    // effect represents, 65535 << shift (Linux tcp_select_initial_window(),
+    // tcp_output.c:271-273, and 65535 without window scaling, tcp_input.c:6916-6917)
+    if (state->window_clamp > 0) {
+        uint64_t maxWin = (uint64_t)TCP_MAX_WIN << (state->ws_enabled ? state->rcv_wnd_scale : 0);
+        state->window_clamp = (uint32_t)std::min<uint64_t>(state->window_clamp, maxWin);
+        state->rcv_ssthresh = std::min(state->rcv_ssthresh, state->window_clamp);
+    }
     // Linux tcp_init_buffer_space(): the receive space starts at the smallest of the
     // offer, the window and the initial window of 10 MSS, and the measurement of DRS
     // starts now, at the first unread byte
@@ -3753,13 +3849,21 @@ void TcpConnection::updateRcvQueueVars()
 //    tcpEV << "receiveQ: receiveQLength=" << receiveQueue->getQueueLength() << " maxRcvBuffer=" << state->maxRcvBuffer << " usedRcvBuffer=" << state->usedRcvBuffer << " freeRcvBuffer=" << state->freeRcvBuffer << "\n";
 }
 
+bool TcpConnection::isWindowShrinkInEffect() const
+{
+    // windowShrinkAllowed, as Linux with tcp_shrink_window=1: the window shrinks only when
+    // a non-zero receive window scale is in effect (ip-sysctl.rst:1213-1216)
+    return state->windowShrinkAllowed && state->ws_enabled && state->rcv_wnd_scale > 0;
+}
+
 uint32_t TcpConnection::selectRcvWnd()
 {
     // windowShrinkAllowed, as Linux with tcp_shrink_window=1 (__tcp_select_window()): the
     // offer is the free buffer at the payload ratio, rounded down to the window scale;
     // zero when it falls under 1/16 of the buffer (or under one MSS or one scale unit)
     // while less than half the buffer is free; and at most rcv_ssthresh, aligned up.
-    if (state->windowShrinkAllowed) {
+    // Linux shrinks only when a non-zero window scale is in effect (tcp_output.c:3340-3344)
+    if (isWindowShrinkInEffect()) {
         uint32_t rcvbuf = state->rcvBufferSize > 0 ? state->rcvBufferSize : state->maxRcvBuffer;
         uint64_t freeSpace = rcvBufOccupancy < rcvbuf ? (((uint64_t)rcvbuf - rcvBufOccupancy) * rcvScalingRatio) >> 8 : 0;
         uint64_t fullSpace = ((uint64_t)rcvbuf * rcvScalingRatio) >> 8;
@@ -3781,25 +3885,51 @@ uint32_t TcpConnection::selectRcvWnd()
     // the offer: the advertised window less the in-order data that the application did
     // not read. The out-of-order data uses only the buffer.
     // With windowAutoTuning, the window that auto-tuning reached takes the place of the
-    // advertised window. A locked buffer counts the unread data below, at their
+    // advertised window. windowAutoTuning counts the unread data below, at their
     // truesize; there, as Linux (__tcp_select_window()), they do not count against the
     // auto-tuned window too.
     if (state->rcvBufferSize > 0) {
         uint32_t window = state->rcv_ssthresh > 0 ? std::min(state->rcv_ssthresh, state->window_clamp) : state->maxRcvBuffer;
-        uint32_t unread = state->rcv_ssthresh > 0 && state->rcvbufLocked ? 0 : receiveQueue->getAcknowledgedDataLength();
+        uint32_t unread = state->rcv_ssthresh > 0 ? 0 : receiveQueue->getAcknowledgedDataLength();
         win = std::min(win, window > unread ? window - unread : 0);
     }
 
     // a buffer that SO_RCVBUF locked does not grow, so the offer may promise only its
-    // free space, charged at the truesize of the Linux skbs (tcp_space())
+    // free space, charged at the truesize of the Linux skbs (tcp_space()), and so do
+    // windowAutoTuning, as Linux, and windowShrinkAllowed without a window scale, which
+    // does not shrink; each with the receiver SWS avoidance of Linux
+    // __tcp_select_window() (tcp_output.c:3348-3399): zero
+    // when less than half the full space is free and less than one MSS of the peer or
+    // 1/16 of the buffer; without a window scale, the window still open when it is
+    // within one MSS of the free space, else the free space rounded down to the MSS, so
+    // the right edge moves by whole segments (RFC 9293 MUST-39, rfc9293.txt:2274-2276)
+    if (((state->rcvbufLocked || state->rcv_ssthresh > 0) && state->rcvBufferSize > 0) || state->windowShrinkAllowed) {
+        int64_t freeSpace = rcvBufOccupancy < bufferSize ? (((uint64_t)bufferSize - rcvBufOccupancy) * rcvScalingRatio) >> 8 : 0;
+        int64_t allowedSpace = ((uint64_t)bufferSize * rcvScalingRatio) >> 8;
+        int64_t fullSpace = std::min<int64_t>(state->rcv_ssthresh > 0 ? state->window_clamp : state->maxRcvBuffer, allowedSpace);
+        int64_t mss = std::min<int64_t>(rcvMssEstimate, fullSpace);
+        int64_t scaleUnit = (state->ws_enabled && state->rcv_wnd_scale) ? (1 << state->rcv_wnd_scale) : 1;
+        if (mss <= 0)
+            return 0;
+        if (freeSpace < fullSpace / 2) {
+            freeSpace = freeSpace / scaleUnit * scaleUnit;
+            if (freeSpace < allowedSpace / 16 || freeSpace < mss)
+                return 0;
+        }
+        freeSpace = std::min<int64_t>(freeSpace, win);
+        if (scaleUnit > 1)
+            return (uint32_t)((freeSpace + scaleUnit - 1) / scaleUnit * scaleUnit);
+        int64_t window = state->rcv_wnd;
+        if (window <= freeSpace - mss || window > freeSpace)
+            window = freeSpace / mss * mss;
+        else if (mss == fullSpace && freeSpace > window + fullSpace / 2)
+            window = freeSpace;
+        return (uint32_t)window;
+    }
+
     // (the full space of the SWS rule is the receive buffer, RCV.BUFF of RFC 9293
     // section 3.8.6.2.2, when there is one)
     uint32_t fullSpace = state->rcvBufferSize > 0 ? std::min(state->maxRcvBuffer, state->rcvBufferSize) : state->maxRcvBuffer;
-    if (state->rcvbufLocked && state->rcvBufferSize > 0) {
-        uint64_t freeSpace = rcvBufOccupancy < state->rcvBufferSize ? (((uint64_t)state->rcvBufferSize - rcvBufOccupancy) * rcvScalingRatio) >> 8 : 0;
-        win = (uint32_t)std::min<uint64_t>(win, freeSpace);
-        fullSpace = (uint32_t)std::min<uint64_t>(fullSpace, ((uint64_t)state->rcvBufferSize * rcvScalingRatio) >> 8);
-    }
 
     // Following lines are based on [Stevens, W.R.: TCP/IP Illustrated, Volume 2, chapter 26.7, pages 878-879]:
     // Don't advertise less than one full-sized segment to avoid SWS
@@ -3846,7 +3976,7 @@ uint16_t TcpConnection::updateRcvWnd()
 
     // windowShrinkAllowed: the right edge may move back; rcv_mwnd_seq keeps the largest
     // edge that the receiver offered
-    if (state->windowShrinkAllowed) {
+    if (isWindowShrinkInEffect()) {
         state->rcv_adv = state->rcv_nxt + win;
         emit(rcvAdvSignal, state->rcv_adv);
         if (seqGreater(state->rcv_adv, state->rcv_mwnd_seq))
@@ -3898,6 +4028,27 @@ uint32_t TcpConnection::getFlightSize() const
 {
     uint32_t outstanding = state->snd_max - state->snd_una;
     return outstanding > state->limitedTransmitBytes ? outstanding - state->limitedTransmitBytes : 0;
+}
+
+void TcpConnection::countLimitedTransmitData(uint32_t oldSndMax, uint32_t congestionWindow)
+{
+    // RFC 5681 section 3.2 step 2 leaves out of FlightSize the "additional data sent in
+    // limited transmit" (rfc5681.txt:483-486), the data beyond the congestion window:
+    // "the sender can only send two segments beyond the congestion window" (RFC 3042
+    // section 2, rfc3042.txt:137-140). So with RACK, where RFC 6675 does not apply (RFC
+    // 8985 section 9.2), the new data that a send outside a recovery takes beyond
+    // SND.UNA + cwnd counts, by the outstanding data and whatever the count of the bytes
+    // in flight is; data that lies beyond cwnd only because cwnd fell was sent inside
+    // the window and stays in FlightSize. With SACK in the DupThresh mode, RFC 6675
+    // governs, and its step (3) counts its data itself (limitedTransmitByPipe()); without
+    // SACK, each segment of Limited Transmit counts whole (receivedDuplicateAck()).
+    bool rtoRecovery = state->afterRto
+            || (state->rtoRecoveryPoint != 0 && seqLess(state->snd_una, state->rtoRecoveryPoint));
+    bool rfc6675 = state->sack_enabled && state->lossDetectionMode != 1;
+    uint32_t windowEnd = state->snd_una + congestionWindow;
+    uint32_t from = seqGreater(oldSndMax, windowEnd) ? oldSndMax : windowEnd;
+    if (!state->lossRecovery && !rtoRecovery && !rfc6675 && seqGreater(state->snd_max, from))
+        state->limitedTransmitBytes += state->snd_max - from;
 }
 
 void TcpConnection::updateMinRtt(simtime_t rtt)
@@ -3960,13 +4111,16 @@ void TcpConnection::updateMinRtt(simtime_t rtt)
     state->minRtt = v[0];
 }
 
-void TcpConnection::resetDupAcksAfterAckOfNewData()
+void TcpConnection::resetDupAcksAfterAckOfNewData(uint32_t oldLimitedTransmitBytes)
 {
     if (state->duplicateAckOfNewData)
         state->dupacks = 1; // the limitedTransmitBytes of step (3) of this ACK stay
     else {
         state->dupacks = 0;
-        state->limitedTransmitBytes = 0;
+        // the data that this ACK sent beyond SND.UNA + cwnd stays out of FlightSize, as an
+        // ACK with SACK information can lead to the recovery (RFC 3042 section 2); the data
+        // of the ACKs before it goes
+        state->limitedTransmitBytes = state->limitedTransmitBytes > oldLimitedTransmitBytes ? state->limitedTransmitBytes - oldLimitedTransmitBytes : 0;
     }
     state->duplicateAckOfNewData = false;
 }
@@ -4014,6 +4168,10 @@ bool TcpConnection::updateWndInfo(const Ptr<const TcpHeader>& tcpHeader, bool do
         state->snd_wnd = true_window;
         if (state->snd_wnd > state->max_window)
             state->max_window = state->snd_wnd;
+        if (state->snd_wnd > 0)
+            state->zeroWindowStartTime = -1;
+        else if (state->zeroWindowStartTime < SIMTIME_ZERO)
+            state->zeroWindowStartTime = simTime();
         EV_INFO << "Updating send window from segment: new wnd=" << state->snd_wnd << "\n";
         state->snd_wl1 = tcpHeader->getSequenceNo();
         state->snd_wl2 = tcpHeader->getAckNo();

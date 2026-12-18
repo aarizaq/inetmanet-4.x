@@ -33,16 +33,24 @@ simple LinuxTcp extends Tcp
         // the lost data, plus the retransmitted data; without SACK, tcp_add_reno_sack() counts each duplicate ACK
         bytesInFlightRule = default("linux");
         conn*.algorithm.hystartEnabled = default(true);
+        // bictcp_update(): while no W_max is known, CUBIC grows cwnd by at least one segment for each 20 acknowledged
+        conn*.algorithm.cntClamp = default(20);
+        // cubictcp_recalc_ssthresh(): CUBIC takes ssthresh from cwnd in whole segments
+        conn*.algorithm.ssthreshRule = default("linux");
+        // bictcp_update(): the Reno-friendly estimate of CUBIC grows by the fixed 0.53 segments per round trip
+        conn*.algorithm.alphaRule = default("linux");
         initialWindow = default("rfc6928");
         // loss recovery: tcp_recovery=1, tcp_frto=2, tcp_reordering=3
         adaptiveReorderingEnabled = default(true);
         frtoEnabled = default(true);
+        tlpRule = default("linux");
         lossUndoEnabled = default(true);
         retainSackAfterRto = default(true);
         // the duplicate ACK: tcp_may_update_window() takes the window of an ACK at snd_una only
         // when it grows or is zero, and only then sets FLAG_WIN_UPDATE
         duplicateAckWindowRule = default("linux");
         rackReoTimerGranularity = default(4ms);
+        rackRttOrder = default("linux");
         // timers: tcp_set_rto(), TCP_RTO_MIN, TCP_RTO_MAX, tcp_retries2, tcp_syn_retries,
         // tcp_syn_linear_timeouts, tcp_probe_timer(), and a TIME_WAIT of 60 s (TCP_TIMEWAIT_LEN)
         seedRttFromHandshake = default(true);
@@ -89,4 +97,14 @@ simple LinuxTcp extends Tcp
         dropSynData = default(true);
         // a SYN that arrives again in SYN_RCVD of a passive open: tcp_check_req() re-sends the SYN-ACK
         resendSynAckForRepeatedSyn = default(true);
+        // the ACK of a SYN-ACK that completes a simultaneous open: tcp_data_queue() reports the SYN by a D-SACK block
+        dsackForRepeatedSyn = default(true);
+        // a SYN-ACK whose TSecr this side did not send: tcp_rcv_synsent_state_process() answers it with an RST (PAWSACTIVEREJECTED)
+        synAckTsecrCheck = default(true);
+        // an ICMP error in SYN_SENT: tcp_v4_mtu_reduced() lowers the advmss of the route, which the MSS option of the next SYN takes
+        mssOptionFollowsPathMtu = default(true);
+        // data that waits for a zero window: tcp_check_probe_timer() arms the probe timer one RTO from then
+        firstProbeFromDataWait = default(true);
+        // AccECN: tcp_ecn_received_counters() demands an ACK at once at each change of the ECN codepoint
+        accEcnChangeTriggeredAck = default("linux");
 }

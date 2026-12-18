@@ -190,10 +190,19 @@ TcpEventCode TcpConnection::processSegment1stThru8th(Packet *tcpSegment, const P
         readHeaderOptions(tcpHeader);
     }
 
+    // RFC 7323 appendix D saves TS.Recent before the acceptability test (rfc7323.txt:2326-2327),
+    // so that the ACK of a segment that the test rejects echoes it (rfc7323.txt:2340-2342),
+    // as for the copy that a lost ACK made the sender send again (rfc7323.txt:2583-2587).
+    // tsRecentAfterAckCheck: of the segments that the window test rejects, only a copy that ends
+    // at RCV.NXT, which tcp_sequence() of Linux lets pass (tcp_input.c:4816)
+    bool tsRecentFirst = !state->tsRecentAfterAckCheck || tcpHeader->getSequenceNo() + tcpSegment->getByteLength() - tcpHeader->getHeaderLength().get<B>() == state->rcv_nxt;
+    if (acceptable && tsRecentFirst)
+        updateTsRecent(tcpHeader);
+
     if (acceptable)
         acceptable = isSegmentAcceptable(tcpSegment, tcpHeader);
 
-    if (acceptable)
+    if (acceptable && !tsRecentFirst)
         updateTsRecent(tcpHeader);
 
     int payloadLength = tcpSegment->getByteLength() - tcpHeader->getHeaderLength().get<B>();
@@ -225,17 +234,22 @@ TcpEventCode TcpConnection::processSegment1stThru8th(Packet *tcpSegment, const P
                     state->accEcnReflectCodepoint = receivedEcnCodepoint(tcpSegment);
                     state->accEcnReflectAce = true;
                 }
-                if (state->resendSynAckForRepeatedSyn && fsm.getState() == TCP_S_SYN_RCVD && !state->active && !tcpHeader->getAckBit()) {
+                bool repeatedSyn = fsm.getState() == TCP_S_SYN_RCVD && !state->active && !tcpHeader->getAckBit();
+                bool synAceZero = !tcpHeader->getAeBit() && !tcpHeader->getCwrBit() && !tcpHeader->getEceBit();
+                // AccECN server (RFC 9768 section 3.1.5): after a SYN with (AE,CWR,ECE) =
+                // (0,0,0), the server "MUST NOT set ECT on any packet for the rest of the
+                // connection", also when the SYN gets the plain ACK
+                if (repeatedSyn && state->accEcnNegotiated && synAceZero)
+                    state->accEcnNoEct = true;
+                // AccECN server (RFC 9768 section 3.2.3.2.2): a second SYN "with a request
+                // for AccECN support" gets the SYN/ACK again ("SHOULD retransmit")
+                bool accEcnRepeatedRequest = state->accEcnNegotiated && tcpHeader->getAeBit() && tcpHeader->getCwrBit() && tcpHeader->getEceBit();
+                if (repeatedSyn && (state->resendSynAckForRepeatedSyn || accEcnRepeatedRequest)) {
                     EV_DETAIL << "Re-sending SYN-ACK for the retransmitted SYN\n";
                     // AccECN server (RFC 9768 section 3.1.5): the SYN-ACK feeds back the IP
-                    // ECN codepoint of the latest SYN, and after a SYN with (AE,CWR,ECE) =
-                    // (0,0,0), the server "MUST NOT set ECT on any packet for the rest of the
-                    // connection"
-                    if (state->accEcnNegotiated) {
+                    // ECN codepoint of the latest SYN
+                    if (state->accEcnNegotiated)
                         state->accEcnReflectCodepoint = receivedEcnCodepoint(tcpSegment);
-                        if (!tcpHeader->getAeBit() && !tcpHeader->getCwrBit() && !tcpHeader->getEceBit())
-                            state->accEcnNoEct = true;
-                    }
                     // it counts as a SYN-ACK retransmission (Linux increments
                     // num_retrans in inet_rtx_syn_ack())
                     state->syn_rexmit_count++;
@@ -455,15 +469,19 @@ TcpEventCode TcpConnection::processSegment1stThru8th(Packet *tcpSegment, const P
         }
 
         // A SYN-ACK that completes a simultaneous open repeats the SYN that this
-        // side already received: report its one sequence number by a D-SACK, with
-        // an immediate ACK, as Linux tcp_data_queue() does for a segment below
-        // rcv_nxt (RFC 2883)
+        // side already received: with SACK and D-SACK in use, it gets an immediate
+        // ACK, as Linux tcp_data_queue() sends for a segment below rcv_nxt. A D-SACK
+        // block reports only "a duplicate contiguous sequence of data" (RFC 2883
+        // section 4, rfc2883.txt:189-190), and a SYN is no data; dsackForRepeatedSyn
+        // reports its one sequence number by a D-SACK, as Linux does
         if (tcpHeader->getSynBit() && state->sack_enabled && state->dsack_enabled
                 && seqLess(tcpHeader->getSequenceNo(), state->rcv_nxt))
         {
-            state->start_seqno = tcpHeader->getSequenceNo();
-            state->end_seqno = tcpHeader->getSequenceNo() + 1;
-            state->snd_dsack = true;
+            if (state->dsackForRepeatedSyn) {
+                state->start_seqno = tcpHeader->getSequenceNo();
+                state->end_seqno = tcpHeader->getSequenceNo() + 1;
+                state->snd_dsack = true;
+            }
             state->ack_now = true;
             sendAck();
         }
@@ -707,13 +725,28 @@ TcpEventCode TcpConnection::processSegment1stThru8th(Packet *tcpSegment, const P
                 // drops it, and a partial duplicate adds its new part
                 uint32_t addedBytes = receiveQueue->getAmountOfBufferedBytes() - oldBufferedBytes;
                 // in-order data (Linux tcp_event_data_recv() in tcp_data_queue())
-                if (!seqGreater(tcpHeader->getSequenceNo(), oldRcvNxt) && seqGreater(state->rcv_nxt, oldRcvNxt))
+                if (!seqGreater(tcpHeader->getSequenceNo(), oldRcvNxt) && seqGreater(state->rcv_nxt, oldRcvNxt)) {
                     measureRcvRtt();
+                    // adaptiveDelayedAcks, as Linux tcp_measure_rcv_mss() (tcp_input.c:266-278, 305-307): a
+                    // segment shorter than the received MSS, or one of that size with PSH, likely ends a write
+                    // of the peer, so a read that empties the receive queue sends its ACK (dataReadByApp())
+                    bool shortSegment = (uint32_t)payloadLength < rcvMssEstimate;
+                    if (state->adaptiveDelayedAcks && (shortSegment || tcpHeader->getPshBit())) {
+                        if (shortSegment && state->ackPushed)
+                            state->ackPushedTwice = true;
+                        state->ackPushed = true;
+                    }
+                }
                 if (payloadLength > 0) {
                     // rcv_mwnd_seq is still the highest edge before this arrival: a
                     // segment beyond it came in by acceptBeyondBufferAtEmptyQueue
                     if (seqGreater(tcpHeader->getSequenceNo() + payloadLength, state->rcv_mwnd_seq))
                         overWindowAcceptPending = true;
+                    // windowAutoTuning, as Linux tcp_data_queue_ofo() (tcp_input.c:5485-5497):
+                    // out-of-order data grow the offer before their charge and the growth of the
+                    // buffer, and only with SACK, so that the duplicate ACKs keep their window
+                    if (seqGreater(tcpHeader->getSequenceNo(), oldRcvNxt) && state->sack_enabled)
+                        growRcvSsthresh(payloadLength);
                     if (addedBytes > 0)
                         chargeRcvBuffer(addedBytes);
                     // windowAutoTuning, as Linux (tcp_clamp_window()): when the charged
@@ -733,14 +766,10 @@ TcpEventCode TcpConnection::processSegment1stThru8th(Packet *tcpSegment, const P
                         growRcvBufferForOutOfOrderData(tcpHeader->getSequenceNo() + payloadLength);
                 }
 
-                // windowAutoTuning, as Linux (tcp_grow_window(), also for out-of-order
-                // data): each data segment grows the offer by max(2 * MSS, 2 * its
-                // length), up to the clamp
-                if (state->rcv_ssthresh > 0 && state->rcv_ssthresh < state->window_clamp && payloadLength > 0) {
-                    uint32_t increase = std::max<uint32_t>(2 * state->snd_mss, 2 * payloadLength);
-                    state->rcv_ssthresh += std::min(state->window_clamp - state->rcv_ssthresh, increase);
-                    EV_DETAIL << "Window auto-tuning: the offer grows to " << state->rcv_ssthresh << "\n";
-                }
+                // windowAutoTuning, as Linux tcp_event_data_recv() (tcp_input.c:1058): in-order
+                // data grow the offer after their charge
+                if (payloadLength > 0 && !seqGreater(tcpHeader->getSequenceNo(), oldRcvNxt))
+                    growRcvSsthresh(payloadLength);
 
                 // RFC 5681, page 8:
                 // "3.2 Fast Retransmit/Fast Recovery
@@ -776,11 +805,11 @@ TcpEventCode TcpConnection::processSegment1stThru8th(Packet *tcpSegment, const P
                     // just initialized the algorithm. A TCP Fast Open server can have sent data
                     // in SYN_RCVD: an ACK beyond the SYN-ACK acknowledges data.
                     bool acksFastOpenData = state->fastopenAccelerated && seqGreater(tcpHeader->getAckNo(), state->iss + 1);
+                    uint32_t oldLimitedTransmitBytes = state->limitedTransmitBytes;
                     if (fsm.getState() != TCP_S_SYN_RCVD || acksFastOpenData)
                         tcpAlgorithm->receivedAckForUnackedData(old_snd_una);
-
                     // in the receivedAckForUnackedData we need the old value
-                    resetDupAcksAfterAckOfNewData();
+                    resetDupAcksAfterAckOfNewData(oldLimitedTransmitBytes);
 
                     emit(dupAcksSignal, state->dupacks);
                 }
@@ -1346,14 +1375,15 @@ TcpEventCode TcpConnection::processSegmentInSynSent(Packet *tcpSegment, const Pt
     //   are acceptable then,
     //"
     if (tcpHeader->getSynBit()) {
-        // RFC 7323, Linux tcp_rcv_synsent_state_process() (PAWSACTIVEREJECTED): a
+        // synAckTsecrCheck, as Linux tcp_rcv_synsent_state_process() (PAWSACTIVEREJECTED): a
         // SYN-ACK whose TSecr does not echo a timestamp that this connection sent,
         // between the first SYN and now on its timestamp clock, gets an RST
         // <SEQ=SEG.ACK><CTL=RST>, and the connection stays in SYN_SENT. The lower
         // bound is the first SYN (Linux tp->retrans_stamp): a SYN-ACK to an earlier
         // copy of the SYN is valid. The check comes before the SYN-ACK changes any
-        // state, as in Linux.
-        if (tcpHeader->getAckBit() && state->ts_support && state->firstSynSentTime >= SIMTIME_ZERO) {
+        // state, as in Linux. RFC 7323 checks no TSecr here (rfc7323.txt:2247-2259),
+        // so by default an acceptable SYN-ACK enters ESTABLISHED (RFC 9293 section 3.10.7.3)
+        if (state->synAckTsecrCheck && tcpHeader->getAckBit() && state->ts_support && state->firstSynSentTime >= SIMTIME_ZERO) {
             for (size_t i = 0; i < tcpHeader->getHeaderOptionArraySize(); i++) {
                 auto ts = dynamic_cast<const TcpOptionTimestamp *>(tcpHeader->getHeaderOption(i));
                 if (ts == nullptr || ts->getEchoedTimestamp() == 0)
@@ -1388,6 +1418,7 @@ TcpEventCode TcpConnection::processSegmentInSynSent(Packet *tcpSegment, const Pt
         if (tcpHeader->getAckBit()) {
             state->snd_una = tcpHeader->getAckNo();
             sendQueue->discardUpTo(state->snd_una);
+            notifyZerocopyCompletions(); // the SYN-ACK can acknowledge the data of a Fast Open SYN
 
             rexmitQueue->discardUpTo(state->snd_una);
 
@@ -1811,6 +1842,7 @@ bool TcpConnection::processAckInEstabEtc(Packet *tcpSegment, const Ptr<const Tcp
 
         // acked data no longer needed in send queue
         sendQueue->discardUpTo(discardUpToSeq);
+        notifyZerocopyCompletions(); // the ACK can cover the data of a Fast Open SYN
 
         // TCP_INFO time counters (busy_time): read-only bookkeeping -- if this ACK just
         // caught snd_una up to snd_max with nothing left queued either, the
@@ -1822,7 +1854,7 @@ bool TcpConnection::processAckInEstabEtc(Packet *tcpSegment, const Ptr<const Tcp
             state->busyTimeAccumulated += simTime() - state->busyStartTime;
             state->busyStartTime = -1;
         }
-        updateSndbufLimitedChrono(); // an ACK of all data ends a limited interval
+        updateSndbufLimitedChrono(false); // an ACK of all data ends a limited interval
 
         // acked data no longer needed in rexmit queue
         uint32_t sackedBeforeDiscard = state->sack_enabled ? rexmitQueue->getTotalAmountOfSackedBytes() : 0;
@@ -1893,10 +1925,10 @@ bool TcpConnection::processAckInEstabEtc(Packet *tcpSegment, const Ptr<const Tcp
         bool acksFastOpenData = state->fastopenAccelerated && seqGreater(tcpHeader->getAckNo(), state->iss + 1);
         if (payloadLength == 0 && (fsm.getState() != TCP_S_SYN_RCVD || acksFastOpenData)) {
             // notify
+            uint32_t oldLimitedTransmitBytes = state->limitedTransmitBytes;
             tcpAlgorithm->receivedAckForUnackedData(old_snd_una);
-
             // in the receivedAckForUnackedData we need the old value
-            resetDupAcksAfterAckOfNewData();
+            resetDupAcksAfterAckOfNewData(oldLimitedTransmitBytes);
 
             emit(dupAcksSignal, state->dupacks);
         }
@@ -1932,6 +1964,22 @@ void TcpConnection::countAccEcnReceived(Packet *tcpSegment, int payloadLength)
         else if (ecn == IP_ECN_ECT_1)
             state->rcvEct1Bytes += payloadLength;
     }
+    // section 3.2.2.5.1, change-triggered ACKs: "An AccECN Data Receiver SHOULD emit an
+    // ACK whenever a data packet marked CE arrives after the previous packet was not CE"
+    // (rfc9768.txt:1553-1555). The previous packet is a packet of any kind (1562-1564);
+    // before the first one after the handshake, it is the SYN or the SYN-ACK. The other
+    // changes keep the delayed ACK. accEcnChangeTriggeredAck = "linux": Linux demands an
+    // ACK at once at each change of the codepoint (ICSK_ACK_NOW), also at a pure ACK, and
+    // the demand waits for the next ACK; its active opener starts from Not-ECT, not from
+    // the SYN-ACK (tcp_ecn_received_counters(), tcp_ecn.h:317-326; tcp.c:3435).
+    bool linuxRule = tcpMain->accEcnChangeAckLinux;
+    int previousEcn = state->rcvLastEcnCodepoint >= 0 ? state->rcvLastEcnCodepoint
+            : linuxRule && state->active ? IP_ECN_NOT_ECT : state->accEcnReflectCodepoint;
+    if (linuxRule ? ecn != previousEcn : ecn == IP_ECN_CE && payloadLength > 0 && previousEcn != IP_ECN_CE) {
+        EV_INFO << "AccECN: the ECN codepoint changed from " << previousEcn << " to " << ecn << ", the next ACK goes at once\n";
+        state->ack_now = true;
+    }
+    state->rcvLastEcnCodepoint = ecn;
 }
 
 void TcpConnection::processAccEcnAce(const Ptr<const TcpHeader>& tcpHeader)
@@ -2109,9 +2157,9 @@ void TcpConnection::process_TIMEOUT_SYN_REXMIT(TcpEventCode& event)
         return;
     }
 
-    // TCP Fast Open: the third transmission of a SYN with a Fast Open option or
-    // data suggests a path that drops them (RFC 7413 section 4.1.3.1); Linux
-    // tcp_fastopen_active_detect_blackhole() detects it one timeout later
+    // TCP Fast Open: the first timeout of a SYN with a Fast Open option or data is a
+    // negative response (RFC 7413 section 4.1.3.1, rfc7413.txt:534-537, 544-546); Linux
+    // tcp_fastopen_active_detect_blackhole() detects the black hole at the third timeout
     if (fsm.getState() == TCP_S_SYN_SENT && (state->fastopenSynCarriedOption || state->fastopenSynDataLen > 0)
         && state->syn_rexmit_count == TFO_BLACKHOLE_REXMIT_COUNT)
         tcpMain->recordFastOpenBlackhole();

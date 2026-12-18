@@ -24,11 +24,11 @@ std::string DcTcpFamilyStateVariables::str() const
 {
     std::stringstream out;
     out << TcpClassicAlgorithmBaseStateVariables::str();
-    out << " dctcp_alpha=" << dctcp_alpha;
+    out << " dctcpAlpha=" << dctcpAlpha;
     out << " dctcp_windEnd=" << dctcp_windEnd;
     out << " dctcp_bytesAcked=" << dctcp_bytesAcked;
     out << " dctcp_bytesMarked=" << dctcp_bytesMarked;
-    out << " dctcp_gamma=" << dctcp_gamma;
+    out << " dctcpGamma=" << dctcpGamma;
 
     return out.str();
 }
@@ -37,11 +37,11 @@ std::string DcTcpFamilyStateVariables::detailedInfo() const
 {
     std::stringstream out;
     out << TcpClassicAlgorithmBaseStateVariables::detailedInfo();
-    out << " dctcp_alpha=" << dctcp_alpha;
+    out << " dctcpAlpha=" << dctcpAlpha;
     out << " dctcp_windEnd=" << dctcp_windEnd;
     out << " dctcp_bytesAcked=" << dctcp_bytesAcked;
     out << " dctcp_bytesMarked=" << dctcp_bytesMarked;
-    out << " dctcp_gamma=" << dctcp_gamma;
+    out << " dctcpGamma=" << dctcpGamma;
     return out.str();
 }
 
@@ -56,17 +56,19 @@ void DcTcp::initializeAlgorithm()
     double g = par("g");
     if (!(g > 0 && g <= 1))
         throw cRuntimeError("g must be more than 0 and at most 1, but it is %g", g);
-    state->dctcp_gamma = g;
+    state->dctcpGamma = g;
 }
 
 bool DcTcp::processEce(uint32_t numBytesAcked)
 {
     // DCTCP replaces the halving of RFC 3168 with a reduction in proportion to the
     // fraction of marked bytes (RFC 8257 section 3.3). A return value of true tells
-    // the shared ACK path that cwnd changed, so this ACK does not also grow it.
+    // the shared ACK path not to grow cwnd at this ACK: the cut or an ECN-Echo ACK.
     if (!state || !state->ect)
         return false;
 
+    // an ACK with ECE, or with AccECN one that reports new CE marks, is an ECN-Echo ACK
+    bool eceAck = state->gotEce;
     countBytes(numBytesAcked);
 
     // Applying DcTcp style cwnd update only if there was congestion and the window has not yet been reduced during current interval
@@ -74,7 +76,7 @@ bool DcTcp::processEce(uint32_t numBytesAcked)
         state->sndCwr = true;
 
         // RFC 8257 3.3.9
-        state->snd_cwnd = state->snd_cwnd * (1 - state->dctcp_alpha / 2);
+        state->snd_cwnd = state->snd_cwnd * (1 - state->dctcpAlpha / 2);
 
         conn->emit(cwndSignal, state->snd_cwnd);
 
@@ -85,7 +87,11 @@ bool DcTcp::processEce(uint32_t numBytesAcked)
         return true;
     }
 
-    return false;
+    // RFC 8257 section 3.4: DCTCP grows its window "in the same way as conventional TCP",
+    // and section 3.3 changes only the size of the cut of RFC 3168, so an ECN-Echo ACK after
+    // the cut does not grow cwnd either (rfc3168.txt:970-972); Linux grows no cwnd in its
+    // CWR state (tcp_cong_control())
+    return eceAck;
 }
 
 void DcTcp::ackedInFastRecovery(uint32_t numBytesAcked)
@@ -139,10 +145,10 @@ void DcTcp::countBytes(uint32_t numBytesAcked)
 
         // RFC 8257 3.3.6
         // DCTCP.Alpha = DCTCP.Alpha * (1 - g) + g * M
-        state->dctcp_alpha = state->dctcp_alpha * (1 - state->dctcp_gamma) + state->dctcp_gamma * ratio;
-        conn->emit(calcLoadSignal, state->dctcp_alpha);
+        state->dctcpAlpha = state->dctcpAlpha * (1 - state->dctcpGamma) + state->dctcpGamma * ratio;
+        conn->emit(calcLoadSignal, state->dctcpAlpha);
         EV_INFO << "DCTCP: end of a window of data: " << state->dctcp_bytesMarked << " of " << state->dctcp_bytesAcked
-                << " bytes marked, alpha=" << state->dctcp_alpha << "\n";
+                << " bytes marked, alpha=" << state->dctcpAlpha << "\n";
 
         // RFC 8257 3.3.7
         state->dctcp_windEnd = state->snd_nxt;

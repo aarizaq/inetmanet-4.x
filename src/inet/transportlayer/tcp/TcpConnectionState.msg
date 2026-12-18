@@ -142,7 +142,9 @@ struct TcpStateVariables
     uint32_t snd_una = 0;           // send unacknowledged
     uint32_t snd_nxt = 0;           // send next (drops back on retransmission)
     uint32_t snd_max = 0;           // max seq number sent (needed because snd_nxt is re-set on retransmission)
+                                    // a zero-window probe octet that the receiver did not accept counts as not sent: the next probe or the data after the window opens send it again as its first transmission, and snd_max falls back to snd_una then (unsendWindowProbe())
     uint32_t snd_wnd = 0;           // send window
+    simtime_t zeroWindowStartTime = -1; // the time from which snd_wnd has been zero, for the first zero-window probe (RFC 9293 SHLD-29); -1: the window is open
     uint32_t snd_sml = 0;           // the end of the last small segment of new data (Linux tp->snd_sml), for minshallNagle
     uint32_t max_window = 0;        // the largest send window so far, Max(SND.WND) of the sender SWS avoidance (RFC 9293 section 3.8.6.2.1; Linux tp->max_window)
     bool minshallNagle = false;     // the Nagle of Minshall (minshallNagle parameter)
@@ -184,6 +186,8 @@ struct TcpStateVariables
     int synLinearTimeouts = 0;      // the retransmissions of a SYN after which its timeout does not double yet (synLinearTimeouts parameter)
     bool dropSynData = false;       // the data of a SYN that Fast Open does not accept is dropped (dropSynData parameter)
     bool resendSynAckForRepeatedSyn = false; // a SYN that arrives again in SYN_RCVD of a passive open gets the SYN-ACK again, as Linux, not a plain ACK (resendSynAckForRepeatedSyn parameter)
+    bool dsackForRepeatedSyn = false; // the ACK of a SYN-ACK that completes a simultaneous open reports its SYN by a D-SACK block, as Linux (dsackForRepeatedSyn parameter)
+    bool mssOptionFollowsPathMtu = false; // an ICMP error in SYN_SENT that lowers the MSS lowers the MSS option of the next SYN too, as Linux (mssOptionFollowsPathMtu parameter)
     bool cwndLimitedSlowStart = false; // the slow start of Rfc5681CongestionControl, TcpTahoe, TcpWestwood and TcpVegas grows cwnd only while the sender uses it (cwndLimitedSlowStart parameter)
     bool cwndLimitedCongestionAvoidance = false; // the congestion avoidance of Rfc5681CongestionControl, TcpTahoe, TcpWestwood and TcpVegas grows cwnd only while the sender uses it (cwndLimitedCongestionAvoidance parameter)
     uint32_t rcvRttUs = 0;          // the receive RTT of Linux, in microseconds times 8 (rcv_rtt_est.rtt_us of tcp_rcv_rtt_update()); 0: no sample yet
@@ -217,6 +221,8 @@ struct TcpStateVariables
     bool adaptiveDelayedAcks = false;           // the delayed ACK of Linux (adaptiveDelayedAcks parameter)
     uint32_t quickAckCounter = 0;               // the ACKs that still go at once (Linux icsk_ack.quick)
     uint32_t pingpongCount = 0;                 // the replies within one ATO after an arrival (Linux icsk_ack.pingpong); at the threshold, the connection is interactive
+    bool ackPushed = false;                     // the ACK waits for an in-order segment that likely ends a write of the peer: shorter than the received MSS, or of that size with PSH (Linux ICSK_ACK_PUSHED); a read that empties the receive queue sends the ACK
+    bool ackPushedTwice = false;                // a second short segment came before the ACK (Linux ICSK_ACK_PUSHED2): the read sends the ACK also in the pingpong mode
     simtime_t ackAto = 0;                       // the adaptive delayed ACK timeout (Linux icsk_ack.ato); 0: no data arrived yet
     simtime_t lastDataRecvTime = 0;             // the arrival of the last in-order data (Linux icsk_ack.lrcvtime)
     uint32_t delayedAckFrameCount = 2;          // the full-sized segments after which a delayed ACK goes at once (delayedAckFrameCount parameter)
@@ -253,6 +259,7 @@ struct TcpStateVariables
     bool windowUpdateAfterRead = false; // a READ that opens the window enough sends a window update, as Linux (windowUpdateAfterRead parameter)
     bool rfc5961AckCheck = false;   // the ACK check of RFC 5961 section 5.2 (rfc5961AckCheck parameter)
     bool tsRecentAfterAckCheck = false; // TS.Recent not from a segment that acknowledges unsent data, as Linux (tsRecentAfterAckCheck parameter)
+    bool synAckTsecrCheck = false;  // in SYN_SENT, an RST for a SYN-ACK whose TSecr this connection did not send, as Linux (synAckTsecrCheck parameter)
     simtime_t ts_recent_stamp = SIMTIME_ZERO; // when TS.Recent was last set: after 24 days, TS.Recent is invalid for PAWS (RFC 7323 section 5.5; Linux rx_opt.ts_recent_stamp)
     uint32_t last_ack_sent = 0;     // RFC 7323: Last.ACK.sent, the last ACK field sent
     simtime_t time_last_segment_received; // the arrival of the last segment of this connection, where the idle time of keepalive starts (RFC 9293 MUST-26)
@@ -282,7 +289,7 @@ struct TcpStateVariables
 
     // those counters would logically belong to TcpAlgorithm, but it's a lot easier to manage them here
     uint32_t dupacks = 0;    // current number of received consecutive duplicate ACKs
-    uint32_t limitedTransmitBytes = 0;    // new data that Limited Transmit sent on the current duplicate ACKs (RFC 5681 section 3.2 step 2 leaves it out of FlightSize)
+    uint32_t limitedTransmitBytes = 0;    // Limited Transmit data, which RFC 5681 section 3.2 step 2 leaves out of FlightSize: with RACK the new data sent beyond SND.UNA + cwnd at the ACKs before a recovery, in the DupThresh mode each byte of RFC 6675 step (3), without SACK each byte sent at the first two duplicate ACKs
     uint32_t snd_sacks = 0;    // number of sent sacks
     uint32_t rcv_sacks = 0;    // number of received sacks
     uint32_t rcv_oooseg = 0;    // number of received out-of-order segments
@@ -340,6 +347,7 @@ struct TcpStateVariables
     bool accEcnNegotiated = false; // set once 3WHS negotiation determines this connection uses AccECN, not classic ECN or no-ECN
     bool aeSynSent = false; // client: the SYN requested Accurate ECN (AE, CWR and ECE)
     uint32_t rcvCePkts = 0; // AccECN receiver: the CE-marked acceptable packets received (r.cep less its initial value 5)
+    int rcvLastEcnCodepoint = -1; // AccECN receiver: the IP ECN codepoint of the last acceptable packet, for the change-triggered ACK (RFC 9768 section 3.2.2.5.1); -1: none since the handshake
     uint32_t deliveredCePkts = 0; // AccECN sender: the CE marks that the ACE field reported (s.cep less its initial value 5)
     int accEcnReflectCodepoint = -1; // AccECN: the IP ECN codepoint of the received SYN (server) or SYN-ACK (client), which the handshake encoding of the ACE field feeds back (RFC 9768 Tables 2 and 3)
     bool accEcnReflectAce = false; // AccECN client: the next pure ACK feeds back the codepoint of the SYN-ACK instead of the counter
@@ -375,8 +383,9 @@ struct TcpStateVariables
     int lossDetectionMode = 0;    // 0 = classic DupThresh (RFC 6675), 1 = RACK time-based
     simtime_t rackXmitTime = 0;   // send time of the most recently delivered (SACKed/ACKed) segment
     uint32_t rackEndSeq = 0;      // end sequence number of that segment
-    simtime_t rackRtt = 0;        // RTT of the ACK that last advanced the RACK point
+    simtime_t rackRtt = 0;        // RTT of the most recently sent segment that the last ACK delivered (RFC 8985 RACK.rtt), or of the segment that the order of Linux selects (rackRttOrder)
     bool rackReordSeen = false;   // whether reordering has been observed (widens the reordering window)
+    bool linuxRackRttOrder = false; // RACK.rtt from the cumulatively acknowledged segment with the highest sequence number, as Linux (rackRttOrder parameter)
     uint32_t priorFack = 0;       // the highest SACKed sequence number before the options of the current segment (Linux prior_fack)
     bool adaptiveReorderingEnabled = false; // set from the adaptiveReorderingEnabled parameter
     bool dsack_enabled = false;    // report duplicate segments by D-SACK blocks (RFC 2883), set from the dsackEnabled parameter
@@ -409,6 +418,8 @@ struct TcpStateVariables
     bool tlpEnabled = false;       // set from the tlpEnabled parameter
     uint32_t tlpHighSeq = 0;       // snd_max after the probe (RFC 8985 TLP.end_seq); 0 = no probe outstanding
     bool tlpRetrans = false;       // the outstanding probe retransmitted data (RFC 8985 TLP.is_retrans)
+    bool tlpRttMeasured = false;   // an RTT was measured since the last probe or the start of the connection (RFC 8985 section 7.3, condition 2)
+    bool linuxTlpRule = false;     // the probe of Linux tcp_schedule_loss_probe() and tcp_send_loss_probe() (tlpRule parameter)
 
     // TCP_INFO time counters (busy_time/rwnd_limited): cumulative time bookkeeping, read-only
     // with respect to every send/receive decision -- consulted only by TcpStatusInfo.

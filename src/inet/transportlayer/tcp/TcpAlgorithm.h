@@ -42,6 +42,7 @@ class INET_API TcpAlgorithm : public SimpleModule
     int maxRexmitCount = 0; // the retransmissions of one segment, after which the connection aborts
     simtime_t maxPersistTimeout; // the upper limit of the interval of the zero-window probes
     bool swsOverrideAfterRto = false; // the override timeout of the sender SWS avoidance is one RTO, as Linux
+    bool firstProbeFromDataWait = false; // the first zero-window probe one RTO after data begins to wait, as Linux
     bool linuxEceAtOneSegment = false; // an ECN-Echo at a congestion window of one segment resets no timer and holds no data, as Linux (eceAtOneSegment)
     simtime_t delayedAckTimeout; // the longest delay of an ACK
     bool sendDataWithFirstAck = true; // the data that waits at the end of an active open goes with the ACK of the SYN-ACK
@@ -108,6 +109,7 @@ class INET_API TcpAlgorithm : public SimpleModule
         if (maxPersistTimeout <= SIMTIME_ZERO)
             throw cRuntimeError("maxPersistTimeout must be more than 0, but it is %s", maxPersistTimeout.str().c_str());
         swsOverrideAfterRto = tcpMain->par("swsOverrideAfterRto");
+        firstProbeFromDataWait = tcpMain->par("firstProbeFromDataWait");
         linuxEceAtOneSegment = !strcmp(tcpMain->par("eceAtOneSegment").stringValue(), "linux");
         delayedAckTimeout = tcpMain->par("delayedAckTimeout");
         if (delayedAckTimeout < SIMTIME_ZERO)
@@ -217,6 +219,13 @@ class INET_API TcpAlgorithm : public SimpleModule
      * the delayed-ACK timer.
      */
     virtual void ackSent() = 0;
+
+    /**
+     * Called after a READ of the application took data from the receive queue;
+     * receiveQueueEmpty tells whether data still waits there. The delayed ACK of Linux
+     * (adaptiveDelayedAcks) may send its ACK now (__tcp_cleanup_rbuf()).
+     */
+    virtual void dataReadByApp(bool receiveQueueEmpty) {}
 
     /**
      * Called when a Fast Open server retransmits its SYN-ACK: it set its initial

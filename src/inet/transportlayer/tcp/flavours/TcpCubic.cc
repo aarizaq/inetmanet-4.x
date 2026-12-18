@@ -65,14 +65,16 @@ void TcpCubic::initializeAlgorithm()
     state->cubic_c = par("c");
     state->cubic_fast_convergence = par("fastConvergence");
     state->cubic_tcp_friendliness = par("tcpFriendliness");
-    state->cubic_delta = par("delta");
-    state->cubic_cnt_clamp = par("cntClamp");
+    state->cubicDelta = par("delta");
+    state->cubicCntClamp = par("cntClamp");
     state->hystart_enabled = par("hystartEnabled");
     state->hystart_detect = par("hystartDetect");
     state->hystart_low_window = par("hystartLowWindow");
     state->hystart_ack_delta = par("hystartAckDelta");
     state->hystart_delay_min = par("hystartDelayMin");
     state->hystart_delay_max = par("hystartDelayMax");
+    state->linuxSsthreshRule = !strcmp(par("ssthreshRule").stringValue(), "linux");
+    state->linuxAlphaRule = !strcmp(par("alphaRule").stringValue(), "linux");
 
     cubicReset();
 }
@@ -151,7 +153,7 @@ void TcpCubic::receivedAckForUnackedData(uint32_t firstSeqAcked)
     else if (state->lossRecovery)
         recovery->receivedAckForUnackedData(numBytesAcked);
     else if (processEce(numBytesAcked))
-        ; // an ECN-Echo reaction replaces this ACK's window growth (RFC 3168)
+        ; // an ECN-Echo ACK, with or without the reaction, does not grow the window (RFC 3168)
     else if (state->snd_cwnd < state->ssthresh)
         slowStart(numSegmentsAcked);
     else if (numSegmentsAcked > 0)
@@ -288,6 +290,10 @@ uint32_t TcpCubic::cubicUpdate(uint32_t segmentsAcked)
         state->cubic_epoch_start = simTime();
         state->cubic_ack_cnt = segmentsAcked;
         state->cubic_tcp_cwnd = segCwnd;
+        // RFC 9438 section 4.10: a slow start that ends without a congestion event leaves
+        // W_max undefined and sets cwnd_prior = cwnd (rfc9438.txt:851-854).
+        if (state->cwndPrior == 0)
+            state->cwndPrior = segCwnd;
 
         if (state->cubic_last_max_cwnd <= segCwnd) {
             // Already at or above the last known W_max: the curve starts here
@@ -319,17 +325,23 @@ uint32_t TcpCubic::cubicUpdate(uint32_t segmentsAcked)
     else
         cnt = 100 * segCwnd; // beyond the target: grow only marginally
 
-    // Before the first loss there is no W_max to aim at, so cap the count to
-    // keep the window moving.
-    if (state->cubic_last_max_cwnd == 0 && cnt > state->cubic_cnt_clamp)
-        cnt = state->cubic_cnt_clamp;
+    // Linux caps the count while no W_max is known (tcp_cubic.c:293-294); RFC 9438 has no
+    // cap, and a cntClamp of 0 gives none (sections 4.5, 4.8 and 4.10).
+    if (state->cubicCntClamp > 0 && state->cubic_last_max_cwnd == 0 && cnt > state->cubicCntClamp)
+        cnt = state->cubicCntClamp;
 
     if (state->cubic_tcp_friendliness) {
-        // Track the window an AIMD(1, beta) Reno flow would have reached and
-        // never grow slower than it. This is the binding term just after an RTO,
-        // where W_max was cleared and the curve alone would crawl.
-        delta = (segCwnd * BETA_SCALE) >> 3;
-        while (delta > 0 && state->cubic_ack_cnt > delta) {
+        // Track the window W_est that a Reno flow would have reached and never grow
+        // slower than it. This is the binding term just after an RTO, where W_max was
+        // cleared and the curve alone would crawl. W_est grows by alpha_cubic for each
+        // cwnd of acknowledged segments: the fixed 0.53 of Linux, and 1 once W_est has
+        // reached cwnd_prior (RFC 9438 section 4.3, rfc9438.txt:580-584), unless alphaRule
+        // is "linux".
+        while (true) {
+            bool alphaOne = !state->linuxAlphaRule && state->cubic_tcp_cwnd >= state->cwndPrior;
+            delta = alphaOne ? segCwnd : (segCwnd * BETA_SCALE) >> 3;
+            if (delta == 0 || state->cubic_ack_cnt <= delta)
+                break;
             state->cubic_ack_cnt -= delta;
             state->cubic_tcp_cwnd++;
         }
@@ -373,16 +385,15 @@ void TcpCubic::processRttSample(const simtime_t& rtt)
 {
     // Right after a window reduction the samples still describe the old, larger
     // window, so let the connection settle before trusting them.
-    if (state->cubic_epoch_start != -1 && simTime() - state->cubic_epoch_start < state->cubic_delta)
+    if (state->cubic_epoch_start != -1 && simTime() - state->cubic_epoch_start < state->cubicDelta)
         return;
 
     if (state->cubic_delay_min == -1 || state->cubic_delay_min > rtt)
         state->cubic_delay_min = rtt;
 
-    // HyStart only acts in slow start, and only once the window is large enough
-    // for the detectors to be meaningful.
-    if (state->hystart_enabled && state->snd_cwnd <= state->ssthresh
-        && state->snd_cwnd >= state->hystart_low_window * state->snd_effmss)
+    // HyStart only acts in slow start; hystartUpdate() keeps its rounds at every window
+    // and looks for the exit only from the low window on.
+    if (state->hystart_enabled && state->snd_cwnd <= state->ssthresh)
         hystartUpdate(rtt);
 }
 
@@ -399,6 +410,12 @@ void TcpCubic::hystartUpdate(const simtime_t& delay)
     // sample away and delay every delay check by one ACK.
     if (seqGreater(state->snd_una, state->hystart_end_seq))
         hystartReset();
+
+    // Only once the window is large enough for the detectors to be meaningful. Linux
+    // checks the low window after the start of a new round (tcp_cubic.c:389-394), so the
+    // rounds also start and end below it.
+    if (state->snd_cwnd < state->hystart_low_window * state->snd_effmss)
+        return;
 
     simtime_t now = simTime();
 
@@ -446,12 +463,12 @@ simtime_t TcpCubic::hystartDelayThresh(const simtime_t& t) const
     return t;
 }
 
-uint32_t TcpCubic::calculateSsthresh(uint32_t bytesInFlight)
+uint32_t TcpCubic::calculateSsthresh(uint32_t flightSize)
 {
     uint32_t segCwnd = state->snd_cwnd / state->snd_effmss;
 
     EV_DETAIL << "Loss at cwnd=" << segCwnd << " segments, in flight="
-              << bytesInFlight / state->snd_effmss << " segments\n";
+              << flightSize / state->snd_effmss << " segments\n";
 
     // Fast convergence (RFC 9438 section 4.7): a flow that lost before reaching
     // the previous W_max is facing a new competitor, so it gives up a little
@@ -461,11 +478,20 @@ uint32_t TcpCubic::calculateSsthresh(uint32_t bytesInFlight)
     else
         state->cubic_last_max_cwnd = segCwnd;
 
+    state->cwndPrior = segCwnd; // RFC 9438 section 4.6, Figure 5: cwnd_prior = cwnd
+
     state->cubic_epoch_start = -1; // the epoch ends with the reduction, and a hold in it
     state->cubic_hold_start = -1;
     state->cubic_last_time = -1; // every window reduction forces a cnt recomputation
 
-    return std::max(static_cast<uint32_t>(segCwnd * state->cubic_beta), 2u) * state->snd_effmss;
+    // RFC 9438 section 4.6, Figure 5: ssthresh = max(flight_size * beta_cubic, 2*SMSS)
+    // (rfc9438.txt:646-647, 678-685). Linux takes cwnd in whole segments (tcp_cubic.c:352),
+    // which grows in slow start up to twice the flight (tcp_is_cwnd_limited()); RFC 9438
+    // allows cwnd only with a measure that keeps cwnd from growing while less is in flight
+    // (MUST, rfc9438.txt:663-668), so only ssthreshRule "linux" takes it.
+    if (state->linuxSsthreshRule)
+        return std::max(static_cast<uint32_t>(segCwnd * state->cubic_beta), 2u) * state->snd_effmss;
+    return std::max(static_cast<uint32_t>(flightSize * state->cubic_beta), 2 * state->snd_effmss);
 }
 
 } // namespace tcp

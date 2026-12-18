@@ -96,9 +96,10 @@ and an :ned:`Ieee80211RadioMedium` module.
 Configuration keys for the UDP traffic, the radio, and the radio medium are defined
 in the ``General`` configuration in :download:`omnetpp.ini <../omnetpp.ini>`.
 
-``wifiHost1`` sends 2000-byte UDP packets to ``wifiHost2`` every 0.5 seconds,
+``wifiHost1`` sends 2000-byte UDP packets to ``wifiHost2`` every 0.5 milliseconds,
 which corresponds to about 32 Mbps of application-level traffic. The hosts operate
-in 802.11g mode with 54 Mbps data rate. Here is the traffic configuration in
+in 802.11g mode. No data bitrate is set, so the MAC sends data frames at 24 Mbps,
+the fastest mandatory 802.11g rate. Here is the traffic configuration in
 :download:`omnetpp.ini <../omnetpp.ini>`:
 
 .. literalinclude:: ../omnetpp.ini
@@ -199,6 +200,15 @@ Here is the configuration:
 This configuration just enables block acks. The default block ack threshold is used,
 i.e. block ack requests are sent after five frames.
 
+In the ``General`` configuration, we also set the :par:`basicPostBarResponseRoundTripTimeBound` parameter of the MAC:
+
+.. literalinclude:: ../omnetpp.ini
+   :start-at: basicPostBarResponseRoundTripTimeBound
+   :end-at: basicPostBarResponseRoundTripTimeBound
+   :language: ini
+
+After a block ack request, the sender continues its TXOP only if the block ack arrives within the round-trip time that this parameter allows. The hosts are 209 m apart, so the round trip takes 1.4 μs; 2 μs is enough for hosts up to about 300 m apart. With the default value of 0 s, the block ack arrives too late, and the sender must contend for the channel again after each block ack.
+
 Results
 -------
 
@@ -213,11 +223,11 @@ Here are the results from the simulations:
    :align: center
 
 In our setup, the throughput is the lowest when packets are not fragmented
-(``DFCnofrag`` line), because very few packets are received correctly.
-Throughput improves considerably (by a factor of 20) when fragmentation
+(``DCFnofrag`` line), because very few packets are received correctly.
+Throughput improves considerably (by a factor of about 28) when fragmentation
 is turned on (``DCFfrag`` line). The use of TXOPs (``HCFfrag`` line) again brings
-a two-fold increase in througput by eliminating contention periods.
-The use of block ACKs (``HCFfragblockack`` line) brings another two-fold improvement.
+more than a two-fold increase in throughput by eliminating contention periods.
+The use of block ACKs (``HCFfragblockack`` line) brings another 1.5-fold increase.
 
 Further Analysis
 ~~~~~~~~~~~~~~~~
@@ -280,7 +290,7 @@ It is apparent that in this scenario, the domain in which fragmentation is usefu
 a very small range. Above a certain SNIR threshold, the fragmentation decreases performance,
 and below another threshold, it doesn't make any difference because all packets are lost.
 
-.. note:: The parameter study configurations are defined in :download:`parameterstudy.ini <../parameterstudy.ini>`. The charts are available in ``ParameterStudy.anf``.
+.. note:: The parameter study configurations are defined in :download:`parameterstudy.ini <../parameterstudy.ini>`. The charts are available in ``FragmentationOnlyPacketSize.anf``, ``FragmentationThreshold.anf``, ``FragmentationPacketSize.anf``, and ``FragmentationTxPower.anf``.
 
 Sources: :download:`omnetpp.ini <../omnetpp.ini>`, :download:`FragmentationShowcase.ned <../FragmentationShowcase.ned>`
 

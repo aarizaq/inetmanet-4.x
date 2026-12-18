@@ -58,7 +58,7 @@ cmdenv-log-prefix="[%c]: "
 
 *.*_tcp.advertisedWindow = 5000
 *.*_tcp.mss = 512 # 500 bytes of data with the TS option
-# the subject: the undo of Linux, which needs SACK (Tcp.ned:550), with the timestamps of its Eifel test; both ends
+# the subject: the undo of Linux, which needs SACK (Tcp.ned:552), with the timestamps of its Eifel test; both ends
 # negotiate SACK and timestamps (RFC 2018 section 2, RFC 7323 section 3.2)
 *.*_tcp.lossUndoEnabled = true
 *.*_tcp.timestampSupport = true
@@ -81,8 +81,8 @@ include ../../lib/tcp-scenario.ini
 
 %# No retransmission after the undo. A sends the SYN, the ACK, 1:501, the four segments, the probe and the
 %# retransmission of the timeout; B sends the SYN-ACK, the ACK of 1:501 and one ACK for each two segments (RFC 5681
-%# section 4.2, rfc5681.txt:593-594). The probe goes 2*SRTT + 2 ms after the four segments (RFC 8985 TLP_calc_PTO(),
-%# rfc8985.txt:971-973; the 2 ms of Linux tcp_output.c:3125-3130), with the SRTT of 204 ms of the first RTT sample
+%# section 4.2, rfc5681.txt:593-594). The probe goes 2*SRTT after the four segments (RFC 8985 TLP_calc_PTO(),
+%# rfc8985.txt:971-975; Linux adds 2 ms, tcp_output.c:3125-3130), with the SRTT of 204 ms of the first RTT sample
 %# (RFC 6298 (2.2); the ACK of 1:501 waits 200 ms, Tcp.ned:515). The timer then runs again from the probe
 %# (rfc8985.txt:1064-1065; Linux tcp_output.c:3224-3227), with the RTO of 1 s (RFC 6298 (2.4)). Without the undo, the
 %# go-back-N of the timeout sends 1501:2501 again at the first ACK, and A counts more than 9. The run ends at the STATUS

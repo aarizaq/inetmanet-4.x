@@ -43,7 +43,7 @@ class TcpAlgorithm;
 #define TCP_ECN_MODE_RFC3168          2
 #define TCP_ECN_MODE_ACCECN           3
 #define TCP_ECN_MODE_ACCECN_PASSIVE   4
-#define TFO_BLACKHOLE_REXMIT_COUNT    2   // TCP Fast Open: the retransmission of a Fast Open SYN that suggests a black hole (the third transmission; Linux takes the fourth)
+#define TFO_BLACKHOLE_REXMIT_COUNT    1   // TCP Fast Open: the retransmission of a Fast Open SYN that records a black hole: the first timeout is a negative response (RFC 7413 section 4.1.3.1); Linux takes the third timeout
 #define TCP_MAX_WIN                   65535lu  // 65535 bytes, largest value (16 bit) for (unscaled) window size
 #define TCP_MAX_WIN_SCALED            0x3fffffffL // 2^30-1 bytes, largest value for scaled window size
 #define MAX_SACK_BLOCKS               60  // will only be used with SACK
@@ -171,7 +171,7 @@ class INET_API TcpConnection : public SimpleModule
     int socketAdvertisedWindow = -1;
     int socketReceiveBufferSize = -1;
     int socketSynRetries = -1; // the SYN retries of this connection (TcpSocket::setSynRetries()); -1: the parameter
-    // MSG_ZEROCOPY: the pending completions, by the sequence number that ends the data
+    // MSG_ZEROCOPY: the pending completions, by the sequence number that starts the data
     // of each zero-copy SEND, and the id of the next one (per connection from 0, as the
     // ids of Linux SO_ZEROCOPY)
     std::map<uint32_t, uint32_t> zerocopySeqNums;
@@ -337,7 +337,7 @@ class INET_API TcpConnection : public SimpleModule
      */
     virtual uint32_t getLastRecordBoundaryBefore(uint32_t seq) const;
 
-    /** MSG_ZEROCOPY: notifies the application of each zero-copy SEND whose data went out */
+    /** MSG_ZEROCOPY: notifies the application of each zero-copy SEND at its end, or at the ACK of its Fast Open SYN data */
     virtual void notifyZerocopyCompletions();
 
     /**
@@ -491,7 +491,7 @@ class INET_API TcpConnection : public SimpleModule
 
     /** AccECN: reads the ACE field of an ACK that makes progress, and counts the CE marks that it reports (RFC 9768 section 3.2.2.5) */
     virtual void processAccEcnAce(const Ptr<const TcpHeader>& tcpHeader);
-    /** AccECN receiver: counts the CE mark and the payload bytes of a received segment (RFC 9768 section 3.2). */
+    /** AccECN receiver: counts the CE mark and the payload bytes of a received segment (RFC 9768 section 3.2), and sets ack_now for CE-marked data after a packet that was not CE (section 3.2.2.5.1), or with accEcnChangeTriggeredAck = "linux" at each change of the codepoint. */
     virtual void countAccEcnReceived(Packet *tcpSegment, int payloadLength);
     /**
      * AccECN (RFC 9768 section 3.2.3): whether the next segment after the handshake
@@ -567,12 +567,17 @@ class INET_API TcpConnection : public SimpleModule
     static uint32_t linuxSkbTruesize(uint32_t payloadBytes);
     /**
      * The time that the send buffer limits the sender (Linux TCP_CHRONO_SNDBUF_LIMITED):
-     * it runs while the application writer is blocked, no unsent data waits, and data
-     * is in flight. Called at each event that can change this condition.
+     * a transmission of new data (newDataSent) starts it when the application writer is
+     * blocked and no unsent data waits; it runs while that holds and data is in flight.
+     * Called at each event that can change this condition.
      */
-    virtual void updateSndbufLimitedChrono();
+    virtual void updateSndbufLimitedChrono(bool newDataSent);
     /** Charges the receive buffer with a received data segment (rcvSkbChain). */
     virtual void chargeRcvBuffer(uint32_t payloadBytes);
+    /** windowAutoTuning: the clamp at a new ratio of payload to truesize (tcp_set_window_clamp()) */
+    virtual void moveWindowClampToRatio();
+    /** windowAutoTuning: the growth of the offer by a data segment (tcp_grow_window()) */
+    virtual void growRcvSsthresh(uint32_t payloadLength);
     /** Releases the receive buffer for the data that the application read. */
     virtual void releaseRcvBuffer(uint64_t readBytes);
     /** windowAutoTuning: the growth of the receive buffer with out-of-order data that end at endSeq */
@@ -600,6 +605,11 @@ class INET_API TcpConnection : public SimpleModule
      */
     virtual uint32_t selectRcvWnd();
 
+    /** Utility: whether windowShrinkAllowed may move the right edge back now: only with a
+     *  non-zero receive window scale in effect, as Linux with tcp_shrink_window=1.
+     */
+    virtual bool isWindowShrinkInEffect() const;
+
     /** Utility: update receive window (rcv_wnd), and calculate scaled value if window scaling enabled.
      *  Returns the (scaled) receive window size.
      */
@@ -611,9 +621,17 @@ class INET_API TcpConnection : public SimpleModule
     /**
      * FlightSize for the ssthresh of fast retransmit (RFC 5681 equation (4)): the data
      * that was sent but is not cumulatively acknowledged. Step 2 of RFC 5681 section
-     * 3.2 leaves out the data that Limited Transmit sent on the duplicate ACKs.
+     * 3.2 leaves out the data of Limited Transmit (limitedTransmitBytes).
      */
     virtual uint32_t getFlightSize() const;
+
+    /**
+     * Adds to limitedTransmitBytes the new data beyond SND.UNA + congestionWindow that
+     * a send outside a recovery took, from oldSndMax, the SND.MAX before it (RFC 3042
+     * section 2, for RACK); not with SACK in the DupThresh mode, where RFC 6675 step (3)
+     * counts.
+     */
+    virtual void countLimitedTransmitData(uint32_t oldSndMax, uint32_t congestionWindow);
 
     /**
      * Takes an RTT that was measured from a send time into the minimum RTT of the
@@ -627,9 +645,10 @@ class INET_API TcpConnection : public SimpleModule
      * section 5: "If the incoming ACK is a cumulative acknowledgment, the TCP MUST reset
      * DupAcks to zero"). When the recovery counted the ACK as a duplicate ACK too (an ACK
      * with new SACK information, section 2), DupAcks is 1, and the data that step (3)
-     * sent at it beyond the sending by the window stays out of FlightSize.
+     * sent at it stays out of FlightSize. Otherwise only the Limited Transmit data that
+     * this ACK sent stays: the count less oldLimitedTransmitBytes, the count before it.
      */
-    virtual void resetDupAcksAfterAckOfNewData();
+    virtual void resetDupAcksAfterAckOfNewData(uint32_t oldLimitedTransmitBytes);
 
     /**
      * Records the slow-start threshold in the signal ssthresh, as a double. The threshold

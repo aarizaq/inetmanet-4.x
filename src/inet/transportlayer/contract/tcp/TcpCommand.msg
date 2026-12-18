@@ -52,7 +52,7 @@ enum TcpStatusInd
     TCP_I_SEND_MSG = 11;         // send queue abated, send more messages
     TCP_I_ICMPv4_ERROR = 12;       // ICMPv4 error received (carries ~Icmpv4ErrorInd tag)
     TCP_I_ICMPv6_ERROR = 13;     // ICMPv6 error received (carries ~Icmpv6ErrorInd tag)
-    TCP_I_ZEROCOPY_COMPLETION = 14; // a zerocopy-marked SEND's data has been transmitted (MSG_ZEROCOPY; carries ~TcpZerocopyCompletionInfo)
+    TCP_I_ZEROCOPY_COMPLETION = 14; // TCP is done with the data of a zerocopy-marked SEND: at the end of the SEND, as Linux on a device that copies the data, or at the ACK of its data on a Fast Open SYN (MSG_ZEROCOPY; carries ~TcpZerocopyCompletionInfo)
 }
 
 //
@@ -221,9 +221,9 @@ class TcpSetNotsentLowatCommand extends TcpSetOptionCommand
 
 //
 // TCP_MAXSEG (setsockopt SOL_TCP): the application clamps the Maximum Segment
-// Size for this connection. Like Linux's rx_opt.user_mss, it caps both the MSS
-// this host advertises in its SYN/SYN-ACK and the effective sending MSS. -1
-// (default) means "not set". May be sent before connect()/listen().
+// Size for this connection. Like Linux's rx_opt.user_mss, it caps the MSS this
+// host advertises in its SYN/SYN-ACK and the sending MSS of the setup; after the SYN
+// of the peer it changes nothing. -1 (default): "not set". May come before connect()/listen().
 //
 class TcpSetMaxSegCommand extends TcpSetOptionCommand
 {
@@ -277,10 +277,10 @@ class TcpSetSynRetriesCommand extends TcpSetOptionCommand
 // The application writer's blocked-on-send-buffer state (Linux SOCK_NOSPACE
 // while a blocking write waits in sk_stream_wait_memory). As Linux
 // tcp_cwnd_validate(), the SNDBUF_LIMITED chrono time (tcpi_sndbuf_limited)
-// starts only at a transmission of data while this state is set and the
-// congestion window does not limit the sender, and it stops when the send
-// and retransmission queues are empty. Driven by the application layer, which
-// is where Linux's signal originates too.
+// starts only at a transmission of new data that leaves no unsent data while
+// this state is set; it stops when no data is in flight, new data waits, or
+// the state ends. INET takes each SEND whole, so its flight can fill cwnd where
+// the send buffer of Linux limits it: unlike Linux, it does not check cwnd.
 class TcpSetWriterBlockedCommand extends TcpSetOptionCommand
 {
     bool blocked = false;
@@ -303,9 +303,12 @@ class TcpSetCorkCommand extends TcpSetOptionCommand
 
 //
 // Sent with message kind TCP_I_ZEROCOPY_COMPLETION, in response to a
-// zerocopy-marked SEND (MSG_ZEROCOPY -- see
-// ~TcpSendZerocopyReq/~TcpSocket::sendZerocopy) once that SEND's data has
-// been transmitted.
+// zerocopy-marked SEND (MSG_ZEROCOPY -- see ~TcpSendZerocopyReq/~TcpSocket::
+// sendZerocopy) at the end of that SEND, also when the congestion window or the
+// receive window holds the data back, as Linux on a device that copies the data
+// (tcp_sendmsg_locked(): zerocopy = 0 without NETIF_F_SG, net_zcopy_put() at
+// the end of the send call). A SEND whose data goes on a Fast Open SYN completes
+// when an ACK covers that data (skb_zcopy_set() on the buffer of the SYN data).
 //
 // @see ~TcpStatusInd, ~TcpCommandCode, ~ITcp
 //
@@ -417,22 +420,22 @@ class TcpStatusInfo extends TcpCommand
     // Backoff/retransmit counter: same underlying counter as rexmitCount above (INET
     // does not track Linux's tcpi_backoff and tcpi_retransmits as separate concepts).
     unsigned int backoff;
-    // SACK/RACK-tracked lost bytes (TcpSackRexmitQueue::getTotalAmountOfLostBytes()),
-    // converted to an approximate segment count via integer division by snd_mss -- a
-    // lossy but honest approximation of Linux's tcpi_lost, which counts segments
-    // directly. UINT_MAX if SACK is not enabled on this connection (no loss tracking).
+    // The segments marked lost, as Linux tcpi_lost (lost_out): the lost bytes of the
+    // retransmission queue (TcpSackRexmitQueue::getLost()) in segments of snd_mss, rounded
+    // up. With or without SACK, a timeout marks each outstanding segment lost, and a fast
+    // retransmit without SACK the first one. 0 on a fresh socket.
     unsigned int lost;
     // Retransmitted-and-still-outstanding segments (TcpSackRexmitQueue::getRetrans()),
-    // same segment approximation and UINT_MAX sentinel as `lost` (Linux tcpi_retrans /
-    // retrans_out).
+    // the same segment approximation as `lost`; UINT_MAX if SACK is not enabled on this
+    // connection (Linux tcpi_retrans / retrans_out).
     unsigned int retrans;
     // Linux SK_MEMINFO_RCVBUF (sk->sk_rcvbuf): the live receive-buffer
     // capacity -- receiveBufferSize as configured, grown by windowAutoTuning
     // (Dynamic Right-Sizing, out-of-order data, tcp_clamp_window) on an
     // application-owned socket. 0 when no buffer size is configured.
     unsigned int skRcvbuf;
-    // Cumulative zero-window (persist) probes sent (TcpBaseAlgStateVariables::
-    // zeroWindowProbesSent). UINT_MAX for flavours without persist-probe tracking.
+    // Zero-window (persist) probes that no ACK answered yet (unansweredProbes), as Linux tcpi_probes;
+    // Linux also counts its keepalive probes there, INET not. UINT_MAX for flavours without persist probes.
     unsigned int probes;
     // Total bytes received in-sequence so far (rcv_nxt - irs - 1).
     unsigned int bytesReceived;
